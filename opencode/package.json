@@ -1,0 +1,36 @@
+{
+  "name": "opencode-repl-mode",
+  "version": "0.1.0",
+  "description": "An OpenCode v2 plugin that replaces built-in stateless Code Mode with a persistent, process-isolated Bun REPL.",
+  "type": "module",
+  "license": "MIT",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "repl",
+    "bun",
+    "codemode"
+  ],
+  "files": [
+    "index.mjs",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test --test-concurrency=1 tests/*.test.mjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/FibonaAI/repl-mode.git",
+    "directory": "opencode"
+  },
+  "homepage": "https://github.com/FibonaAI/repl-mode/tree/main/opencode#readme",
+  "bugs": {
+    "url": "https://github.com/FibonaAI/repl-mode/issues"
+  }
+}

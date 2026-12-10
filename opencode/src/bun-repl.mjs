@@ -1,0 +1,739 @@
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { finalizeCapturedImages } from "./images.mjs";
+import { buildReplResetNote } from "./prompt.mjs";
+import { memoryLimitReason, resolveMaxMemoryMiB, watchReplMemory } from "./repl-memory.mjs";
+
+export const DEFAULT_CELL_TIMEOUT_SECONDS = 300;
+export const DEFAULT_MAX_VIEW_CHARS = 50_000;
+const MAX_TIMER_MS = 2_147_483_647;
+const STARTUP_TIMEOUT_MS = 15_000;
+const MAX_STDERR_TAIL_BYTES = 4096;
+// Bun cannot break synchronous JavaScript on SIGINT, so a cell that ignores the IPC cancel is killed.
+const INTERRUPT_GRACE_MS = 1000;
+const CHILD_SCRIPT_PATH = fileURLToPath(new URL("./bun-repl-child.mjs", import.meta.url));
+
+const liveChildPids = new Set();
+let exitHookRegistered = false;
+
+function killProcessTreeSync(pid, signal = "SIGKILL") {
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  if (process.platform === "win32") {
+    try {
+      spawn("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }).unref();
+    } catch {
+      try {
+        process.kill(pid, signal);
+      } catch {
+        /* Already exited. */
+      }
+    }
+    return;
+  }
+  try {
+    process.kill(-pid, signal);
+  } catch {
+    try {
+      process.kill(pid, signal);
+    } catch {
+      /* Already exited. */
+    }
+  }
+}
+
+function registerExitCleanup() {
+  if (exitHookRegistered) return;
+  exitHookRegistered = true;
+  process.once("exit", () => {
+    for (const pid of liveChildPids) killProcessTreeSync(pid, "SIGKILL");
+    liveChildPids.clear();
+  });
+}
+
+function shellQuote(value) {
+  return `'${String(value).replace(/'/g, "'\\''")}'`;
+}
+
+/**
+ * Provision `$REPL_ENV` and a tiny `$REPL_ENV/bin/bun` shim that invokes the host's
+ * embedded Bun binary (`BUN_BE_BUN=1`), so package installs work even when standalone
+ * `bun` is not installed on PATH.
+ */
+export function ensureReplEnvDir(envDir, bunBin) {
+  const resolvedEnv = resolve(envDir);
+  mkdirSync(resolvedEnv, { recursive: true });
+  const pkgPath = join(resolvedEnv, "package.json");
+  if (!existsSync(pkgPath)) {
+    writeFileSync(pkgPath, '{"private":true}\n');
+  }
+  if (process.platform !== "win32" && bunBin) {
+    const binDir = join(resolvedEnv, "bin");
+    mkdirSync(binDir, { recursive: true });
+    const shimPath = join(binDir, "bun");
+    const content = `#!/bin/sh\nexec env BUN_BE_BUN=1 ${shellQuote(bunBin)} "$@"\n`;
+    writeFileSync(shimPath, content, { mode: 0o755 });
+    try {
+      chmodSync(shimPath, 0o755);
+    } catch {
+      /* ignore */
+    }
+  }
+  return resolvedEnv;
+}
+
+function sliceHeadSafe(text, maxUnits) {
+  if (maxUnits <= 0 || text.length <= maxUnits) return text.slice(0, Math.max(0, maxUnits));
+  let end = maxUnits;
+  const last = text.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+  return text.slice(0, end);
+}
+
+function sliceTailSafe(text, maxUnits) {
+  if (maxUnits <= 0 || text.length <= maxUnits) return text.slice(Math.max(0, text.length - Math.max(0, maxUnits)));
+  let start = text.length - maxUnits;
+  const first = text.charCodeAt(start);
+  if (first >= 0xdc00 && first <= 0xdfff) start += 1;
+  return text.slice(start);
+}
+
+function renderTextOutputs(items) {
+  let out = "";
+  let hasText = false;
+  let endsWithNewline = true;
+  for (const item of items) {
+    if (item.type === "line") {
+      if (hasText && !endsWithNewline) out += "\n";
+      out += item.text;
+      hasText = true;
+      endsWithNewline = item.text.length > 0 && item.text.charCodeAt(item.text.length - 1) === 10;
+    } else if (item.type === "stream") {
+      if (item.text.length === 0) continue;
+      out += item.text;
+      hasText = true;
+      endsWithNewline = item.text.charCodeAt(item.text.length - 1) === 10;
+    }
+  }
+  if (hasText && endsWithNewline) out = out.slice(0, -1);
+  return { text: out, hasText };
+}
+
+function truncateTextView(text, outputDir, maxViewChars) {
+  if (text.length <= maxViewChars) return { text, truncated: false, fullOutputPath: undefined };
+  mkdirSync(outputDir, { recursive: true });
+  const fullOutputPath = join(outputDir, `${randomUUID()}.txt`);
+  writeFileSync(fullOutputPath, text, "utf8");
+  const headChars = Math.floor(maxViewChars * 0.4);
+  const tailChars = Math.max(0, maxViewChars - headChars);
+  const omitted = text.length - headChars - tailChars;
+  const notice = `\n\n[Output truncated: ${omitted} characters omitted. Full output saved to ${fullOutputPath}]\n\n`;
+  return {
+    text: sliceHeadSafe(text, headChars) + notice + sliceTailSafe(text, tailChars),
+    truncated: true,
+    fullOutputPath,
+  };
+}
+
+function appendTextSection(existing, section) {
+  if (!section) return existing;
+  return existing ? `${existing}\n${section}` : section;
+}
+
+function sendIpcWithJsonFallback(child, message, jsonFallbackMessage) {
+  if (!child.connected || typeof child.send !== "function") return;
+  try {
+    child.send(message);
+  } catch (error) {
+    if (!child.connected || error?.code === "ERR_IPC_CHANNEL_CLOSED" || error?.code === "EPIPE") return;
+    try {
+      child.send(jsonFallbackMessage());
+    } catch {
+      /* Ignore broken IPC during teardown. */
+    }
+  }
+}
+
+const jsonClone = (value) => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)));
+
+function formatExitReason(code, signal, stderrTail) {
+  const detail = signal ? `signal ${signal}` : `exit code ${code ?? "unknown"}`;
+  const trimmed = stderrTail.trim();
+  return trimmed ? `${detail}: ${trimmed}` : detail;
+}
+
+export class BunReplRuntime {
+  constructor(options = {}) {
+    this.cwd = resolve(options.cwd ?? process.cwd());
+    this.bunBin = options.bunBin || process.env.OPENCODE_REPL_BUN_BIN || process.execPath;
+    this.defaultTimeout = options.defaultTimeout === undefined ? DEFAULT_CELL_TIMEOUT_SECONDS : options.defaultTimeout;
+    this.maxViewChars = options.maxViewChars ?? DEFAULT_MAX_VIEW_CHARS;
+    this.cellsFile = options.cellsFile ? resolve(options.cellsFile) : undefined;
+    this.onUnexpectedExit = options.onUnexpectedExit;
+    this.maxMemoryMiB = resolveMaxMemoryMiB(options.maxMemoryMiB);
+    this.stopMemoryWatch = undefined;
+    this.ownedDirs = [];
+
+    this.envDir = options.envDir ? ensureReplEnvDir(options.envDir, this.bunBin) : undefined;
+    if (options.outputDir) {
+      this.outputDir = resolve(options.outputDir);
+    } else {
+      const dir = mkdtempSync(join(tmpdir(), "opencode-repl-output-"));
+      this.ownedDirs.push(dir);
+      this.outputDir = dir;
+    }
+
+    this.child = undefined;
+    this.readyPromise = undefined;
+    this.stderrTail = "";
+    this.cellSeq = 0;
+    this.executing = false;
+    this.activeCell = undefined;
+    this.syncedCatalog = undefined;
+    this.closed = false;
+  }
+
+  get isRunning() {
+    return Boolean(this.child && this.child.exitCode === null && this.child.signalCode === null && this.child.connected);
+  }
+
+  get isBusy() {
+    return this.executing || this.activeCell !== undefined;
+  }
+
+  _recordCell(entry) {
+    if (!this.cellsFile) return;
+    try {
+      mkdirSync(dirname(this.cellsFile), { recursive: true });
+      appendFileSync(this.cellsFile, JSON.stringify(entry) + "\n");
+    } catch {
+      /* Observational recording must not break execution. */
+    }
+  }
+
+  _killChild(child, signal = "SIGKILL") {
+    const target = child ?? this.child;
+    if (!target) return;
+    if (this.child === target) {
+      this.stopMemoryWatch?.();
+      this.stopMemoryWatch = undefined;
+      this.child = undefined;
+      this.readyPromise = undefined;
+      this.syncedCatalog = undefined;
+    }
+    if (target.pid) {
+      liveChildPids.delete(target.pid);
+      killProcessTreeSync(target.pid, signal);
+    } else {
+      try {
+        target.kill(signal);
+      } catch {
+        /* Already exited. */
+      }
+    }
+  }
+
+  _ensureChild() {
+    if (this.child && this.readyPromise && this.child.exitCode === null && this.child.signalCode === null && this.child.connected) {
+      return { child: this.child, ready: this.readyPromise };
+    }
+    registerExitCleanup();
+    this.stderrTail = "";
+    this.syncedCatalog = undefined;
+
+    const childEnv = {
+      ...process.env,
+      BUN_BE_BUN: "1",
+    };
+    if (this.envDir) {
+      ensureReplEnvDir(this.envDir, this.bunBin);
+      childEnv.REPL_ENV = this.envDir;
+      const envModules = join(this.envDir, "node_modules");
+      childEnv.NODE_PATH = childEnv.NODE_PATH ? `${envModules}${delimiter}${childEnv.NODE_PATH}` : envModules;
+    } else {
+      delete childEnv.REPL_ENV;
+    }
+
+    const args = ["--no-install", CHILD_SCRIPT_PATH];
+    if (this.envDir) args.push(this.envDir);
+
+    const child = spawn(this.bunBin, args, {
+      cwd: this.cwd,
+      detached: process.platform !== "win32",
+      env: childEnv,
+      stdio: ["ignore", "ignore", "pipe", "ipc"],
+      serialization: typeof globalThis.Bun !== "undefined" ? "advanced" : "json",
+    });
+
+    if (child.pid) liveChildPids.add(child.pid);
+    this.child = child;
+    this.stopMemoryWatch?.();
+    this.stopMemoryWatch = undefined;
+
+    let resolveReady;
+    let rejectReady;
+    let readySettled = false;
+    const ready = new Promise((res, rej) => {
+      resolveReady = res;
+      rejectReady = rej;
+    });
+    const startupTimer = setTimeout(() => {
+      if (!readySettled) {
+        readySettled = true;
+        this._killChild(child, "SIGKILL");
+        rejectReady(new Error(`Bun REPL child did not become ready within ${STARTUP_TIMEOUT_MS}ms`));
+      }
+    }, STARTUP_TIMEOUT_MS);
+    startupTimer.unref?.();
+    this.readyPromise = ready;
+
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", (chunk) => {
+      this.stderrTail = (this.stderrTail + chunk).slice(-MAX_STDERR_TAIL_BYTES);
+    });
+
+    child.on("message", (raw) => {
+      if (!raw || typeof raw !== "object") return;
+      if (raw.type === "ready") {
+        if (!readySettled) {
+          readySettled = true;
+          clearTimeout(startupTimer);
+          // Watch only a started REPL: a startup kill would surface as a spawn failure, not a reset with a reason.
+          if (this.child === child && child.pid) {
+            this.stopMemoryWatch = watchReplMemory(child.pid, this.maxMemoryMiB, (reason) =>
+              this._resetForMemory(child, reason),
+            );
+          }
+          resolveReady(raw);
+        }
+        return;
+      }
+      this._handleChildMessage(child, raw);
+    });
+
+    child.on("error", (err) => {
+      if (child.pid) liveChildPids.delete(child.pid);
+      if (this.child === child) {
+        this.stopMemoryWatch?.();
+        this.stopMemoryWatch = undefined;
+        this.child = undefined;
+        this.readyPromise = undefined;
+        this.syncedCatalog = undefined;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      if (!readySettled) {
+        readySettled = true;
+        clearTimeout(startupTimer);
+        rejectReady(new Error(`Failed to spawn Bun REPL child: ${message}`));
+      }
+      if (this.activeCell && this.activeCell.child === child) {
+        this.activeCell.finish({
+          ok: false,
+          error: `REPL child process error: ${message}`,
+          replResetReason: `REPL child process error: ${message}`,
+        });
+      }
+    });
+
+    child.on("exit", (code, signal) => {
+      if (child.pid) liveChildPids.delete(child.pid);
+      const isCurrent = this.child === child;
+      if (isCurrent) {
+        this.stopMemoryWatch?.();
+        this.stopMemoryWatch = undefined;
+        this.child = undefined;
+        this.readyPromise = undefined;
+        this.syncedCatalog = undefined;
+      }
+      const reason = formatExitReason(code, signal, this.stderrTail);
+      if (!readySettled) {
+        readySettled = true;
+        clearTimeout(startupTimer);
+        rejectReady(new Error(`Bun REPL child exited before becoming ready (${reason})`));
+      }
+      if (this.activeCell && this.activeCell.child === child) {
+        this.activeCell.finish({
+          ok: false,
+          error: `REPL child process exited unexpectedly (${reason}).`,
+          replResetReason: `REPL process exited (${reason})`,
+        });
+      } else if (isCurrent && !this.closed) {
+        this.onUnexpectedExit?.(`REPL process exited (${reason})`);
+      }
+    });
+
+    return { child, ready };
+  }
+
+  _handleChildMessage(child, msg) {
+    const active = this.activeCell;
+    if (!active || active.child !== child || active.cellId !== msg.cellId || active.settled) return;
+
+    if (msg.type === "output") {
+      active.outputs.push(msg.item);
+      return;
+    }
+
+    if (msg.type === "host_call") {
+      void this._dispatchHostCall(active, msg);
+      return;
+    }
+
+    if (msg.type === "done") {
+      const reason = memoryLimitReason(msg.rssBytes, this.maxMemoryMiB);
+      if (reason) this._resetForMemory(child, reason);
+      else if (active.interruptError !== undefined) active.finish({ ok: false, error: active.interruptError });
+      else active.finish({ ok: msg.ok, error: msg.error });
+    }
+  }
+
+  _resetForMemory(child, reason) {
+    if (this.child !== child || this.closed) return;
+    const active = this.activeCell;
+    if (active && active.child === child && !active.settled) {
+      active.finish({ ok: false, error: reason, killChild: true, replResetReason: reason });
+    } else {
+      this._killChild(child, "SIGKILL");
+      this.onUnexpectedExit?.(reason);
+    }
+  }
+
+  async _dispatchHostCall(active, msg) {
+    const bridge = active.toolBridge;
+    const reply = (payload) => {
+      if (active.settled || this.activeCell !== active) return;
+      const base = {
+        type: "host_result",
+        cellId: msg.cellId,
+        callId: msg.callId,
+        ...payload,
+      };
+      sendIpcWithJsonFallback(active.child, base, () => ({
+        ...base,
+        ...(payload.ok ? { value: jsonClone(payload.value) } : {}),
+      }));
+    };
+
+    if (!bridge) {
+      reply({ ok: false, error: "No tool bridge is attached to this REPL cell." });
+      return;
+    }
+
+    try {
+      let value;
+      if (msg.kind === "tool") {
+        value = await bridge.callTool(msg.name ?? "", msg.args);
+      } else if (msg.kind === "searchTools") {
+        value = await bridge.searchTools(msg.query ?? "", msg.options);
+      } else if (msg.kind === "describeTool") {
+        value = await bridge.describeTool(msg.name ?? "");
+      } else if (msg.kind === "describeNamespace") {
+        value = await bridge.describeNamespace(msg.name ?? "");
+      } else {
+        throw new Error(`Unknown host_call kind: ${String(msg.kind)}`);
+      }
+      reply({ ok: true, value });
+    } catch (error) {
+      reply({ ok: false, error: error instanceof Error ? error.message : String(error) });
+    }
+  }
+
+  async execute(code, options = {}) {
+    const id = options.id || randomUUID();
+    const startedAt = new Date().toISOString();
+
+    if (this.closed) {
+      return {
+        content: "REPL runtime is closed.",
+        details: { id, calls: [], aborted: false, timedOut: false, truncated: false, error: "closed" },
+        isError: true,
+      };
+    }
+
+    if (this.executing || this.activeCell) {
+      return {
+        content:
+          "REPL is busy executing another cell. Wait for the current cell to finish before calling codemode again.",
+        details: {
+          id,
+          calls: options.calls ?? [],
+          aborted: false,
+          timedOut: false,
+          truncated: false,
+          busy: true,
+          error: "REPL is busy executing another cell.",
+        },
+        isError: true,
+      };
+    }
+
+    const source = String(code ?? "");
+    const maxViewChars = options.maxViewChars ?? this.maxViewChars;
+    const timeoutSeconds =
+      typeof options.timeout === "number" && Number.isFinite(options.timeout) && options.timeout > 0
+        ? options.timeout
+        : this.defaultTimeout;
+    const timeoutMs =
+      typeof timeoutSeconds === "number" && Number.isFinite(timeoutSeconds) && timeoutSeconds > 0
+        ? Math.min(Math.max(1, Math.round(timeoutSeconds * 1000)), MAX_TIMER_MS)
+        : null;
+
+    if (options.signal?.aborted) {
+      return {
+        content: "REPL cell execution aborted.",
+        details: { id, calls: options.calls ?? [], aborted: true, timedOut: false, truncated: false },
+        isError: true,
+      };
+    }
+
+    this.executing = true;
+    let child;
+    let ready;
+    try {
+      ({ child, ready } = this._ensureChild());
+      await ready;
+    } catch (error) {
+      this.executing = false;
+      const msg = error instanceof Error ? error.message : String(error);
+      return {
+        content: msg,
+        details: { id, calls: options.calls ?? [], aborted: false, timedOut: false, truncated: false, error: msg },
+        isError: true,
+      };
+    }
+
+    if (options.signal?.aborted) {
+      this.executing = false;
+      return {
+        content: "REPL cell execution aborted.",
+        details: { id, calls: options.calls ?? [], aborted: true, timedOut: false, truncated: false },
+        isError: true,
+      };
+    }
+
+    const cellId = ++this.cellSeq;
+    const filename = `bun-repl-cell-${cellId}.mjs`;
+
+    return new Promise((resolveExecute) => {
+      let timer;
+      let killTimer;
+      // Ask the child to reject the pending cell (keeps state); kill it if synchronous code ignores the request.
+      const startInterrupt = (preservedError, fallbackError, fallbackResetReason) => {
+        if (active.settled || active.interruptError !== undefined) return;
+        active.interruptError = preservedError;
+        if (timer !== undefined) clearTimeout(timer);
+        options.toolBridge?.cancelAll?.();
+        const escalate = () =>
+          active.finish({ ok: false, error: fallbackError, killChild: true, replResetReason: fallbackResetReason });
+        if (!child.connected) return escalate();
+        try {
+          child.send({ type: "cancel", cellId, error: preservedError });
+        } catch {
+          return escalate();
+        }
+        killTimer = setTimeout(escalate, INTERRUPT_GRACE_MS);
+        killTimer.unref?.();
+      };
+      const onAbort = () => {
+        active.aborted = true;
+        startInterrupt(
+          "REPL cell execution aborted; partial effects may remain, and existing REPL state was preserved.",
+          "REPL cell execution aborted.",
+          "execution aborted",
+        );
+      };
+
+      const active = {
+        cellId,
+        child,
+        outputs: [],
+        toolBridge: options.toolBridge,
+        settled: false,
+        aborted: false,
+        timedOut: false,
+        interruptError: undefined,
+        finish: ({ ok, error, killChild, replResetReason }) => {
+          if (active.settled) return;
+          active.settled = true;
+          if (timer !== undefined) clearTimeout(timer);
+          if (killTimer !== undefined) clearTimeout(killTimer);
+          options.signal?.removeEventListener("abort", onAbort);
+          options.toolBridge?.cancelAll?.();
+          if (this.activeCell === active) this.activeCell = undefined;
+          this.executing = false;
+          if (killChild) this._killChild(child, "SIGKILL");
+
+          const { text: rawText, hasText } = renderTextOutputs(active.outputs);
+          const capturedImages = active.outputs.filter((item) => item.type === "image").map((item) => item.captured);
+          const finalizedImages =
+            capturedImages.length > 0
+              ? finalizeCapturedImages(capturedImages, { outputDir: this.outputDir })
+              : { blocks: [], notes: [], savedPaths: [], imageCount: 0 };
+
+          const view = truncateTextView(rawText, this.outputDir, maxViewChars);
+          let combinedText = view.text;
+          if (finalizedImages.notes.length > 0) {
+            combinedText = appendTextSection(combinedText, finalizedImages.notes.join("\n"));
+          }
+          if (!ok && error) {
+            combinedText = appendTextSection(combinedText, error);
+          }
+          if (replResetReason) {
+            combinedText = appendTextSection(
+              combinedText,
+              `\n${buildReplResetNote(replResetReason)}`,
+            );
+          }
+          if (!combinedText && finalizedImages.blocks.length === 0) {
+            combinedText = ok ? "(no output)" : "(error)";
+          }
+
+          let content;
+          if (finalizedImages.blocks.length > 0) {
+            content = [];
+            if (combinedText) content.push({ type: "text", text: combinedText });
+            content.push(...finalizedImages.blocks);
+          } else {
+            content = combinedText;
+          }
+
+          const details = {
+            id,
+            calls: options.calls ?? [],
+            aborted: active.aborted,
+            timedOut: active.timedOut,
+            truncated: view.truncated,
+            ...(view.fullOutputPath ? { fullOutputPath: view.fullOutputPath } : {}),
+            ...(!ok && error ? { error } : {}),
+            ...(replResetReason ? { replReset: true, replResetReason } : {}),
+            ...(finalizedImages.imageCount > 0 ? { imageCount: finalizedImages.imageCount } : {}),
+            ...(finalizedImages.savedPaths.length > 0 ? { savedImages: finalizedImages.savedPaths } : {}),
+          };
+
+          this._recordCell({
+            id,
+            status: active.timedOut ? "timed_out" : active.aborted ? "aborted" : ok ? "completed" : "error",
+            startedAt,
+            finishedAt: new Date().toISOString(),
+            timeout_seconds: timeoutSeconds,
+            full_output_path: view.fullOutputPath ?? null,
+            aborted: active.aborted,
+            timedOut: active.timedOut,
+            code_length: source.length,
+            has_text: hasText,
+            ...(finalizedImages.imageCount > 0 ? { image_count: finalizedImages.imageCount } : {}),
+          });
+
+          resolveExecute({
+            content,
+            details,
+            isError: !ok,
+          });
+        },
+      };
+
+      this.activeCell = active;
+      options.signal?.addEventListener("abort", onAbort, { once: true });
+
+      if (timeoutMs !== null) {
+        timer = setTimeout(() => {
+          if (active.settled) return;
+          active.timedOut = true;
+          startInterrupt(
+            `REPL cell timed out after ${timeoutSeconds}s; partial effects may remain, and existing REPL state was preserved.`,
+            `REPL cell timed out after ${timeoutSeconds}s.`,
+            `timed out after ${timeoutSeconds}s (REPL did not respond to interrupt)`,
+          );
+        }, timeoutMs);
+        timer.unref?.();
+      }
+
+      const bridge = options.toolBridge;
+      let catalogPayload;
+      if (bridge) {
+        const nextIdentifiers = bridge.toolIdentifiers ?? [];
+        const nextAllTools = bridge.allToolsList ?? [];
+        const unchanged =
+          this.syncedCatalog &&
+          this.syncedCatalog.toolIdentifiers === nextIdentifiers &&
+          this.syncedCatalog.allTools === nextAllTools;
+        if (!unchanged) {
+          this.syncedCatalog = { toolIdentifiers: nextIdentifiers, allTools: nextAllTools };
+          catalogPayload = { toolIdentifiers: nextIdentifiers, allTools: nextAllTools };
+        }
+      }
+
+      try {
+        child.send({
+          type: "eval",
+          cellId,
+          code: source,
+          filename,
+          hasBridge: Boolean(bridge),
+          ...(catalogPayload ? { catalog: catalogPayload } : {}),
+        });
+      } catch (error) {
+        active.finish({
+          ok: false,
+          error: `Failed to send code to Bun REPL child: ${error instanceof Error ? error.message : String(error)}`,
+          killChild: true,
+          replResetReason: "IPC write failed",
+        });
+      }
+    });
+  }
+
+  async close() {
+    if (this.closed) return;
+    this.closed = true;
+    const active = this.activeCell;
+    if (active && !active.settled) {
+      active.aborted = true;
+      active.finish({
+        ok: false,
+        error: "REPL closed.",
+        killChild: true,
+      });
+    }
+    const child = this.child;
+    if (child) {
+      this.child = undefined;
+      this.readyPromise = undefined;
+      this.syncedCatalog = undefined;
+      if (child.connected) {
+        try {
+          child.send({ type: "close" });
+        } catch {
+          /* ignore */
+        }
+      }
+      await new Promise((resolveClose) => {
+        if (child.exitCode !== null || child.signalCode !== null) {
+          resolveClose();
+          return;
+        }
+        const killTimer = setTimeout(() => {
+          this._killChild(child, "SIGKILL");
+          resolveClose();
+        }, 1000);
+        killTimer.unref?.();
+        child.once("exit", () => {
+          clearTimeout(killTimer);
+          resolveClose();
+        });
+      });
+      if (child.pid) liveChildPids.delete(child.pid);
+    }
+    for (const dir of this.ownedDirs) {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {
+        /* ignore */
+      }
+    }
+    this.ownedDirs.length = 0;
+  }
+}

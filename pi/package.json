@@ -1,0 +1,46 @@
+{
+  "name": "pi-repl-mode",
+  "version": "0.1.0",
+  "description": "A Pi extension that replaces built-in codemode with a persistent, process-isolated Node.js REPL.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/FibonaAI/repl-mode.git",
+    "directory": "pi"
+  },
+  "homepage": "https://github.com/FibonaAI/repl-mode/tree/main/pi#readme",
+  "bugs": {
+    "url": "https://github.com/FibonaAI/repl-mode/issues"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "repl",
+    "nodejs",
+    "codemode"
+  ],
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-agent-core": "*",
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  }
+}

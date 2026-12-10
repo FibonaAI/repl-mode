@@ -1,0 +1,60 @@
+# opencode-repl-mode
+
+[English](README.md) · **简体中文**
+
+一个 OpenCode v2 插件，把内置的无状态 Code Mode（`execute`）换成**持久、进程隔离的 Bun REPL**（`codemode`）。它是 [`pi-repl-mode`](../pi/README.zh-CN.md) 的 OpenCode 版，使用相同的 prompt 和模式。
+
+## 功能
+
+- **持久 Bun REPL**：在 OpenCode 内置的 Bun 上以子进程运行，支持 Bun 和 Node.js API 及顶层 `await`，状态在多轮之间保留。
+- **三种模式**（`on` → `only` → `pure`）：
+  - `on`：保留直接工具，并加上 `codemode`。
+  - `only`：隐藏直接工具，在 `codemode` 里通过 `tools.*` 调用。
+  - `pure`（默认）：类似 `only`，但去掉 OpenCode 内置的文件和 shell 工具（`read`、`edit`、`patch`、`write`、`shell`、`grep`、`glob`），直接用 Bun 和 Node.js API。
+- **图片、MCP 和插件工具**：`image()`、MCP、web、skill、subagent 及其他插件工具都能在 `codemode` 里使用。
+- **可选的 `$REPL_ENV`**：默认关闭；开启后 REPL 可以安装包，而不改动项目依赖。
+
+## 安装
+
+需要 OpenCode `2.4.x`。
+
+```bash
+opencode plugin add opencode-repl-mode
+```
+
+这条命令会把插件写进 `~/.config/opencode/opencode.json`。要设置选项，把这一项改成对象形式：
+
+```json
+{
+  "plugins": [
+    { "package": "opencode-repl-mode", "options": { "mode": "only" } }
+  ]
+}
+```
+
+如果还有其他插件注册了工具，请把本插件放在最后，这样它才能把那些工具接入 `tools.*`。
+
+## 选项
+
+| 选项 | 默认值 | 说明 |
+|---|---|---|
+| `mode` | `"pure"` | 工具暴露方式：`on`、`only` 或 `pure`。 |
+| `toolProtocol` | `"json"` | `codemode` 调用格式：`json` 或 `freeform`。 |
+| `inlineBudget` | `3000` | 内联工具说明的 token 预算。 |
+| `defaultTimeout` | `300` | 每个 cell 的超时秒数。 |
+| `maxMemoryMiB` | `512` | REPL 内存上限（MiB），超过后重置 REPL。 |
+| `allowPackageInstall` | `false` | 是否允许在 `$REPL_ENV` 里安装包。 |
+| `envDir` | `~/.local/share/opencode/opencode-repl-mode/env` | REPL 包的安装目录。 |
+| `outputDir` | `~/.local/share/opencode/opencode-repl-mode/outputs/<sessionId>` | 保存长输出和图片的目录。 |
+| `excludeTools` | `[]` | 完全移除的工具 ID。 |
+| `keepTopLevelTools` | `[]` | 在 `only` 和 `pure` 模式下仍作为直接工具保留的工具 ID。 |
+
+## 开发
+
+```bash
+npm test   # 把 OPENCODE_BIN 设为 OpenCode v2 可执行文件，即可运行端到端测试
+```
+
+## 许可证
+
+MIT

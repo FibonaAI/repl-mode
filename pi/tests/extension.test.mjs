@@ -1,0 +1,1967 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import test from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const EXTENSION_ROOT = resolve(HERE, "..");
+
+const TINY_PNG_BASE64 =
+	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aRX0AAAAASUVORK5CYII=";
+const TINY_PNG_BYTES = Buffer.from(TINY_PNG_BASE64, "base64");
+
+function resolvePiNodeModules() {
+	const candidates = [];
+	if (process.env.PI_NODE_MODULES?.trim()) {
+		candidates.push(resolve(process.env.PI_NODE_MODULES.trim()));
+	}
+	candidates.push(join(EXTENSION_ROOT, "node_modules"));
+
+	// Managed Pi CLI install (~/.pi/agent/install/releases/<ver>/node_modules)
+	const defaultAgentDir = process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent");
+	const currentVersionFile = join(defaultAgentDir, "install", "current-version");
+	if (existsSync(currentVersionFile)) {
+		const version = readFileSync(currentVersionFile, "utf8").trim();
+		if (version) {
+			candidates.push(join(defaultAgentDir, "install", "releases", version, "node_modules"));
+		}
+	}
+
+	for (const candidate of candidates) {
+		const codingAgentPath = join(candidate, "@earendil-works/pi-coding-agent/dist/index.js");
+		if (existsSync(codingAgentPath)) return candidate;
+	}
+	return undefined;
+}
+
+let cachedPiPackages;
+async function loadPiPackages() {
+	if (cachedPiPackages) return cachedPiPackages;
+	try {
+		const [codingAgent, agentCore, ai] = await Promise.all([
+			import("@earendil-works/pi-coding-agent"),
+			import("@earendil-works/pi-agent-core"),
+			import("@earendil-works/pi-ai"),
+		]);
+		cachedPiPackages = { codingAgent, agentCore, ai };
+		return cachedPiPackages;
+	} catch {
+		/* Fall back to discovering installed Pi packages on disk. */
+	}
+
+	const nodeModulesDir = resolvePiNodeModules();
+	assert.ok(
+		nodeModulesDir,
+		"Could not locate @earendil-works/pi-coding-agent. Set PI_NODE_MODULES or install Pi 1.7.0+.",
+	);
+	const codingAgentPath = join(nodeModulesDir, "@earendil-works/pi-coding-agent/dist/index.js");
+	const agentCorePath = join(nodeModulesDir, "@earendil-works/pi-agent-core/dist/index.js");
+	const aiPath = join(nodeModulesDir, "@earendil-works/pi-ai/dist/index.js");
+	const [codingAgent, agentCore, ai] = await Promise.all([
+		import(pathToFileURL(codingAgentPath).href),
+		import(pathToFileURL(agentCorePath).href),
+		import(pathToFileURL(aiPath).href),
+	]);
+	cachedPiPackages = { codingAgent, agentCore, ai };
+	return cachedPiPackages;
+}
+
+function makeAssistantMessage(model, content, stopReason) {
+	return {
+		role: "assistant",
+		content,
+		api: model.api,
+		provider: model.provider,
+		model: model.id,
+		usage: {
+			input: 10,
+			output: 10,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 20,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason,
+		timestamp: Date.now(),
+	};
+}
+
+function createScriptedStreamFn(ai, steps) {
+	const seenContexts = [];
+	let stepIndex = 0;
+	const streamFn = (model, context) => {
+		seenContexts.push(structuredClone(context));
+		const step = steps[stepIndex++];
+		assert.ok(step, `Unexpected extra LLM call #${stepIndex}`);
+		const stream = ai.createAssistantMessageEventStream();
+		const msg = makeAssistantMessage(model, step.content, step.stopReason);
+		queueMicrotask(() => {
+			stream.push({ type: "start", partial: msg });
+			stream.push({ type: "done", reason: step.stopReason, message: msg });
+		});
+		return stream;
+	};
+	return { streamFn, seenContexts };
+}
+
+function replayDeclaredTools(messages) {
+	const active = new Map();
+	for (const message of messages) {
+		if (message.role !== "system") continue;
+		for (const tool of message.toolsAdded ?? []) active.set(tool.name, tool);
+		for (const tool of message.toolsRemoved ?? []) active.delete(tool.name);
+	}
+	return active;
+}
+
+function replayPromptSections(messages) {
+	const sections = {};
+	for (const message of messages) {
+		if (message.role !== "system" || !message.sections) continue;
+		for (const [key, value] of Object.entries(message.sections)) {
+			if (value === null) delete sections[key];
+			else sections[key] = value;
+		}
+	}
+	return sections;
+}
+
+function messageText(msg) {
+	if (!msg) return "";
+	if (typeof msg.content === "string") return msg.content;
+	if (Array.isArray(msg.content)) {
+		return msg.content
+			.filter((b) => b?.type === "text")
+			.map((b) => b.text)
+			.join("\n");
+	}
+	return "";
+}
+
+async function createTestSession(
+	t,
+	{
+		steps = [],
+		initialActiveToolNames,
+		excludedToolNames,
+		sessionManager: existingSessionManager,
+		extensionFactories = [],
+		includeBuiltinCodemode = true,
+		skills = [],
+		modelInput = ["text", "image"],
+		settings = {},
+		flags = {},
+		agentDir: existingAgentDir,
+		cwd: existingCwd,
+		keepRoot = false,
+	} = {},
+) {
+	const { codingAgent, agentCore, ai } = await loadPiPackages();
+	const root = mkdtempSync(join(tmpdir(), "pi-repl-ext-test-"));
+	const cwd = existingCwd ?? join(root, "workspace");
+	const agentDir = existingAgentDir ?? join(root, "agent");
+	mkdirSync(cwd, { recursive: true });
+	mkdirSync(agentDir, { recursive: true });
+
+	const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const prevReplEnv = process.env.REPL_ENV;
+	process.env.PI_CODING_AGENT_DIR = agentDir;
+	delete process.env.REPL_ENV;
+	t.after(() => {
+		if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+		if (prevReplEnv === undefined) delete process.env.REPL_ENV;
+		else process.env.REPL_ENV = prevReplEnv;
+	});
+
+	const additionalSkillPaths = [];
+	for (const skill of skills) {
+		const skillDir = join(root, "skills", skill.name);
+		mkdirSync(skillDir, { recursive: true });
+		writeFileSync(
+			join(skillDir, "SKILL.md"),
+			`---\nname: ${skill.name}\ndescription: ${skill.description}\n---\n\n# ${skill.name}\nInstructions.\n`,
+		);
+		additionalSkillPaths.push(skillDir);
+	}
+
+	const settingsManager = codingAgent.SettingsManager.inMemory({
+		compaction: { enabled: false },
+		retry: { enabled: false },
+		...settings,
+	});
+	const modelRuntime = await codingAgent.ModelRuntime.create({
+		authPath: join(agentDir, "auth.json"),
+		modelsPath: null,
+		refreshOnCreate: false,
+	});
+	modelRuntime.registerProvider("test-provider", {
+		baseUrl: "https://example.invalid",
+		apiKey: "test-key",
+		api: "openai-responses",
+		models: [
+			{
+				id: "test-model",
+				name: "Test Model",
+				reasoning: false,
+				input: modelInput,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 128000,
+				maxTokens: 4096,
+			},
+		],
+	});
+	const model = modelRuntime.getModel("test-provider", "test-model");
+
+	const builtinFactories = includeBuiltinCodemode
+		? [{ name: "codemode", factory: codingAgent.createCodemodeExtension(), replaceable: true, builtin: true }]
+		: [];
+
+	const resourceLoader = new codingAgent.DefaultResourceLoader({
+		cwd,
+		agentDir,
+		settingsManager,
+		noExtensions: true,
+		noSkills: skills.length === 0,
+		noPromptTemplates: true,
+		noThemes: true,
+		noContextFiles: true,
+		additionalExtensionPaths: [EXTENSION_ROOT],
+		additionalSkillPaths,
+		extensionFactories: [...builtinFactories, ...extensionFactories],
+	});
+	await resourceLoader.reload();
+
+	const extResult = resourceLoader.getExtensions();
+	for (const [flagName, flagValue] of Object.entries(flags)) {
+		extResult.runtime.flagValues.set(flagName, flagValue);
+	}
+	const scripted = createScriptedStreamFn(ai, steps);
+	let session;
+	const agent = new agentCore.Agent({
+		initialState: {
+			systemPrompt: "",
+			model,
+			thinkingLevel: "off",
+			tools: [],
+		},
+		convertToLlm: codingAgent.convertToLlm,
+		transformContext: async (messages) => {
+			const runner = session?.extensionRunner;
+			return runner ? runner.emitContext(messages) : messages;
+		},
+		streamFn: scripted.streamFn,
+	});
+
+	const sessionManager = existingSessionManager ?? codingAgent.SessionManager.inMemory(cwd);
+	session = new codingAgent.AgentSession({
+		agent,
+		sessionManager,
+		settingsManager,
+		cwd,
+		resourceLoader,
+		modelRuntime,
+		initialActiveToolNames,
+		excludedToolNames,
+	});
+
+	const statuses = new Map();
+	const notifications = [];
+	await session.bindExtensions({
+		mode: "tui",
+		uiContext: {
+			hasUI: true,
+			notify: (message, level) => {
+				notifications.push({ message, level });
+			},
+			setStatus: (key, text) => {
+				if (text === undefined) statuses.delete(key);
+				else statuses.set(key, text);
+			},
+			theme: {
+				fg: (_color, text) => text,
+				bold: (text) => text,
+			},
+		},
+	});
+
+	let cleaned = false;
+	const cleanup = async () => {
+		if (cleaned) return;
+		cleaned = true;
+		try {
+			await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+		} finally {
+			session.dispose();
+			await modelRuntime.settleCredentialWrites();
+			if (!keepRoot) {
+				rmSync(root, { force: true, recursive: true });
+			}
+		}
+	};
+	t.after(cleanup);
+
+	return {
+		root,
+		cwd,
+		agentDir,
+		codingAgent,
+		session,
+		sessionManager,
+		extResult,
+		modelRuntime,
+		statuses,
+		notifications,
+		seenContexts: scripted.seenContexts,
+		cleanup,
+	};
+}
+
+test("pi-repl-mode cleanly replaces builtin:codemode, disables $REPL_ENV by default, and adds no extra UI controls", async (t) => {
+	const { session, extResult, statuses, agentDir } = await createTestSession(t, {
+		initialActiveToolNames: ["read", "bash", "edit", "write"],
+	});
+
+	assert.equal(extResult.errors.length, 0);
+	const providers = extResult.extensions.filter((e) => e.tools.has("codemode"));
+	assert.equal(providers.length, 1);
+	assert.ok(providers[0].path.startsWith(EXTENSION_ROOT));
+
+	// $REPL_ENV is disabled by default (neither created on disk nor exported in env)
+	const defaultEnvDir = join(agentDir, "pi-repl-mode", "env");
+	assert.equal(process.env.REPL_ENV, undefined);
+	assert.equal(existsSync(defaultEnvDir), false);
+
+	// No extra UI controls beyond CLI flags.
+	assert.equal(session.extensionRunner.getCommand("repl"), undefined);
+	assert.deepEqual([...providers[0].flags.keys()], ["repl-mode", "repl-tool-protocol", "repl-package-install"]);
+	assert.equal(statuses.size, 0);
+
+	// Active by default on registration (no defaultTools: ["+codemode"] required)
+	assert.equal(session.getActiveToolNames().includes("codemode"), true);
+	assert.equal(session.getAllTools().some((tool) => tool.name === "codemode"), true);
+
+	// Can still be disabled cleanly via excludedToolNames (--exclude-tools codemode)
+	const excluded = await createTestSession(t, {
+		initialActiveToolNames: ["read", "bash", "edit", "write"],
+		excludedToolNames: ["codemode"],
+	});
+	assert.equal(excluded.session.getActiveToolNames().includes("codemode"), false);
+
+	// Standard JSON tool calling (no freeform Lark grammar attached)
+	const def = providers[0].tools.get("codemode").definition;
+	assert.equal(def.constrainedSampling, undefined);
+});
+
+for (const [label, setting, flag, expected] of [
+	["default", undefined, undefined, "function"],
+	["settings", "freeform", undefined, "custom"],
+	["flag enables", "json", "freeform", "custom"],
+	["flag disables", "freeform", "json", "function"],
+]) {
+	test(`codemode wire protocol: ${label}`, async (t) => {
+		const raw = '// @options: {"timeout":0}\r\nconsole.log("literal comment");';
+		const plain = 'console.log("line one");\nconsole.log(\'"quoted"\');';
+		const timed = '// @options: {"timeout":0.05}\r\nawait new Promise(r => setTimeout(r, 250)); console.log("finished");';
+		const { session, seenContexts, modelRuntime } = await createTestSession(t, {
+			settings: { replMode: { toolProtocol: setting } },
+			flags: flag ? { "repl-tool-protocol": flag } : {},
+			steps: [raw, timed, plain].map((code, i) => ({
+				content: [{ type: "toolCall", id: `call-${i}`, name: "codemode", arguments: { code } }], stopReason: "toolUse",
+			})).concat([{ content: [{ type: "text", text: "done" }], stopReason: "stop" }]),
+		});
+		await session.prompt("run", { expandPromptTemplates: false });
+		const results = session.messages.filter(m => m.role === "toolResult");
+		assert.match(messageText(results[0]), expected === "custom" ? /finite positive/ : /literal comment/);
+		assert.match(messageText(results[1]), expected === "custom" ? /timed out|timeout/i : /finished/);
+		assert.equal(messageText(results[2]), 'line one\n"quoted"');
+		for (const capable of [true, false]) {
+			let payload;
+			const model = { ...session.model, baseUrl: "http://127.0.0.1:1", compat: { supportsOpenAIGrammarTools: capable } };
+			await modelRuntime.streamSimple(model, seenContexts.at(-1), { apiKey: "test", onPayload(body) {
+				payload = body;
+				throw new Error("Captured request before network I/O");
+			} }).result();
+			const tool = payload?.tools.find(tool => tool.name === "codemode");
+			const custom = capable && expected === "custom";
+			assert.equal(tool?.type, custom ? "custom" : "function");
+			assert.equal(payload.input.some(item => item.type === (custom ? "custom_tool_call_output" : "function_call_output")), true);
+			if (custom) assert.ok(payload.input.some(item => item.type === "custom_tool_call" && item.input === plain));
+		}
+	});
+}
+
+test("replMode.mode='on' keeps built-in & extension tools declared while replacing codemode description with optimized Node REPL prompt", async (t) => {
+	const customExt = (pi) => {
+		pi.registerTool({
+			name: "custom_echo",
+			label: "Custom Echo",
+			description: "Echo text back.",
+			parameters: { type: "object", properties: { msg: { type: "string" } }, required: ["msg"] },
+			async execute(_id, params) {
+				return { content: [{ type: "text", text: `echo:${params.msg}` }], details: {} };
+			},
+		});
+	};
+
+	const { session, seenContexts } = await createTestSession(t, {
+		initialActiveToolNames: ["read", "bash", "edit", "write", "codemode", "custom_echo"],
+		extensionFactories: [customExt],
+		settings: { replMode: { mode: "on" } },
+		steps: [{ content: [{ type: "text", text: "ok" }], stopReason: "stop" }],
+	});
+
+	await session.prompt("hello", { expandPromptTemplates: false });
+	const declared = replayDeclaredTools(seenContexts[0].messages);
+	assert.equal(declared.has("read"), true);
+	assert.equal(declared.has("bash"), true);
+	assert.equal(declared.has("edit"), true);
+	assert.equal(declared.has("write"), true);
+	assert.equal(declared.has("custom_echo"), true);
+	assert.equal(declared.has("codemode"), true);
+
+	const codemodeDesc = declared.get("codemode").description;
+	assert.match(codemodeDesc, /persistent Node\.js REPL/);
+	assert.match(codemodeDesc, /Node\.js runtime \(`process\.execPath`\) is isolated from the workspace/);
+	assert.match(codemodeDesc, /subprocesses use the workspace environment/);
+	assert.doesNotMatch(codemodeDesc, /- Environment:/);
+	assert.doesNotMatch(codemodeDesc, /Promise\.all/);
+	assert.match(codemodeDesc, /enters context/i);
+	assert.doesNotMatch(codemodeDesc, /\{ \.\.\. \}/);
+	assert.doesNotMatch(codemodeDesc, /final expressions are not printed/i);
+	assert.doesNotMatch(codemodeDesc, /to disk/i);
+	assert.doesNotMatch(codemodeDesc, /REPL_ENV|npm/);
+	assert.doesNotMatch(codemodeDesc, /QuickJS|@options|store\(|load\(|text\(|exit\(|models/);
+	assert.match(declared.get("custom_echo").description, /tools\.custom_echo/);
+
+	const sections = replayPromptSections(seenContexts[0].messages);
+	assert.equal(sections.repl_mode, undefined);
+	assert.match(sections.rules ?? "", /In `codemode`, work directly in code to solve tasks, build utilities, or compose available tools\./);
+	assert.match(sections.rules ?? "", /Work efficiently: handle computation, data processing, multi-step orchestration, and independent async work \(`Promise\.all` \/ `Promise\.allSettled`\) in one cell to avoid unnecessary round trips\./);
+	assert.match(sections.rules ?? "", /Use persistent storage effectively: reuse data and functions across turns \(in the REPL or in files as appropriate\), offload large results to variables or files, and bring only the information you need into context\./);
+	assert.doesNotMatch(sections.rules ?? "", /Prefer `codemode` over chaining|use Node\.js modules/i);
+	assert.match(sections.rules ?? "", /The REPL has a memory limit and is killed and reset if exceeded/);
+	assert.match(sections.rules ?? "", /Subprocesses have no default timeout:/);
+	assert.match(sections.rules ?? "", /Context compaction only summarizes conversation history/);
+	assert.doesNotMatch(sections.rules ?? "", /\{ \.\.\. \}/);
+	assert.doesNotMatch(sections.rules ?? "", /Reserve direct `read`/);
+	assert.doesNotMatch(sections.rules ?? "", /to disk/i);
+	assert.doesNotMatch(sections.rules ?? "", /\/repl\b|store\(\)|models\.|REPL_ENV/);
+
+	// Fresh session with no prior codemode calls must NOT inject a reset notice
+	const userMessages = seenContexts[0].messages.filter((m) => m.role === "user");
+	assert.equal(userMessages.length, 1);
+	assert.equal(messageText(userMessages[0]), "hello");
+});
+
+test("replMode.mode='only' reuses Pi native hiddenDeclarations, nested tool catalog, and indirect <skills>", async (t) => {
+	const mcpLikeExt = (pi) => {
+		pi.registerTool({
+			name: "mcp__demo__ping",
+			label: "Ping",
+			description: "Ping MCP server.",
+			exposure: "codemode",
+			namespace: { name: "demo", description: "Demo MCP server", instructions: "Use ping to check health." },
+			parameters: { type: "object", properties: { target: { type: "string" } }, required: ["target"] },
+			outputSchema: { type: "object", properties: { pong: { type: "string" } }, required: ["pong"] },
+			async execute(_id, params) {
+				return {
+					content: [{ type: "text", text: `pong:${params.target}` }],
+					structuredContent: { pong: params.target },
+					details: {},
+				};
+			},
+		});
+	};
+
+	const { session, seenContexts } = await createTestSession(t, {
+		initialActiveToolNames: ["read", "bash", "edit", "write", "codemode"],
+		extensionFactories: [mcpLikeExt],
+		skills: [{ name: "demo-skill", description: "Demo skill for testing indirect skills support." }],
+		settings: { replMode: { mode: "only" } },
+		steps: [{ content: [{ type: "text", text: "ok" }], stopReason: "stop" }],
+	});
+
+	await session.prompt("check mode only", { expandPromptTemplates: false });
+	const declared = replayDeclaredTools(seenContexts[0].messages);
+
+	// Pi's native hiddenDeclarations hides direct tools while keeping codemode declared
+	assert.deepEqual([...declared.keys()], ["codemode"]);
+	const codemodeDesc = declared.get("codemode").description;
+	assert.match(codemodeDesc, /persistent Node\.js REPL/);
+	assert.match(codemodeDesc, /Nested tools:/);
+	assert.match(codemodeDesc, /### `read`/);
+	assert.match(codemodeDesc, /### `mcp__demo__ping`/);
+	assert.doesNotMatch(codemodeDesc, /QuickJS|@options|store\(|models/);
+
+	// Pi's native system prompt keeps <skills> intact with indirect tool wording and unified concise guidelines
+	const sections = replayPromptSections(seenContexts[0].messages);
+	assert.match(sections.skills, /demo-skill/);
+	assert.equal(sections.repl_mode, undefined);
+	assert.match(sections.rules ?? "", /In `codemode`, work directly in code to solve tasks, build utilities, or compose available tools\./);
+	assert.match(sections.rules ?? "", /Work efficiently:.*`Promise\.all` \/ `Promise\.allSettled`/);
+	assert.match(sections.rules ?? "", /Use persistent storage effectively: reuse data and functions across turns/);
+	assert.doesNotMatch(sections.rules ?? "", /Prefer `codemode` over chaining individual tool calls|use Node\.js modules/i);
+	assert.match(sections.rules ?? "", /Context compaction only summarizes conversation history/);
+	assert.doesNotMatch(sections.rules ?? "", /\{ \.\.\. \}/);
+	assert.doesNotMatch(sections.rules ?? "", /Reserve direct `read`/);
+});
+
+test("codemode executes persistent standard Node REPL cells with tools.*, MCP discovery, image(), and Pi native renderers", async (t) => {
+	const mcpExt = (pi) => {
+		pi.registerTool({
+			name: "mcp__browser__screenshot",
+			label: "Screenshot",
+			description: "Capture a screenshot.",
+			exposure: "codemode",
+			namespace: { name: "browser", description: "Browser automation", instructions: "Call screenshot for pages." },
+			parameters: { type: "object", properties: { url: { type: "string" } }, required: ["url"] },
+			outputSchema: {
+				type: "object",
+				properties: {
+					content: { type: "array", items: { type: "object" } },
+					structuredContent: { type: "object" },
+				},
+			},
+			async execute(_id, params) {
+				return {
+					content: [{ type: "text", text: `captured ${params.url}` }],
+					structuredContent: {
+						content: [
+							{ type: "text", text: `captured ${params.url}` },
+							{ type: "image", data: TINY_PNG_BASE64, mimeType: "image/png" },
+						],
+						structuredContent: { url: params.url },
+					},
+					details: {},
+				};
+			},
+		});
+	};
+
+	const { session, cwd, agentDir, codingAgent, extResult } = await createTestSession(t, {
+		initialActiveToolNames: ["read", "bash", "codemode"],
+		extensionFactories: [mcpExt],
+		settings: { replMode: { mode: "only" }, images: { autoResize: false } },
+		steps: [
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-1",
+						name: "codemode",
+						arguments: {
+							code: [
+								"const multiplier = 6;",
+								"async function grab(url) { return await tools.mcp__browser__screenshot({ url }); }",
+								"console.log('ready');",
+							].join("\n"),
+						},
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-2",
+						name: "codemode",
+						arguments: {
+							code: [
+								"const res = await grab('https://example.com');",
+								"const ns = await describeNamespace('browser');",
+								"const found = await searchTools('screenshot');",
+								"image(res.content[1]);",
+								"image('./local.png');",
+								"console.log(JSON.stringify({ value: multiplier * 7, url: res.structuredContent.url, ns: ns.name, found: found.map(f => f.name), replEnv: process.env.REPL_ENV }));",
+							].join("\n"),
+						},
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "all done" }], stopReason: "stop" },
+		],
+	});
+
+	writeFileSync(join(cwd, "local.png"), TINY_PNG_BYTES);
+	await session.prompt("run persistent repl", { expandPromptTemplates: false });
+
+	const toolResults = session.messages.filter((m) => m.role === "toolResult");
+	assert.equal(toolResults.length, 2);
+
+	const r1Text = toolResults[0].content.filter((b) => b.type === "text").map((b) => b.text).join("\n");
+	assert.equal(r1Text, "ready");
+	assert.doesNotMatch(r1Text, /Script completed|<console_output>/);
+
+	const r2 = toolResults[1];
+	assert.equal(r2.isError, false);
+	const r2Text = r2.content.filter((b) => b.type === "text").map((b) => b.text).join("\n");
+	const r2Images = r2.content.filter((b) => b.type === "image");
+	assert.equal(r2Images.length, 2);
+	assert.match(r2Text, /"value":42/);
+	assert.match(r2Text, /"url":"https:\/\/example\.com"/);
+	assert.match(r2Text, /"ns":"browser"/);
+	assert.match(r2Text, /mcp__browser__screenshot/);
+	assert.equal(r2Text.includes(join(agentDir, "pi-repl-mode", "env")), false);
+	assert.equal(r2.details.calls.length, 1);
+	assert.equal(r2.details.calls[0].name, "mcp__browser__screenshot");
+	assert.equal(r2.details.calls[0].status, "ok");
+
+	// Pi's native codemode renderers work cleanly without the QuickJS "Script completed" header
+	codingAgent.initTheme();
+	const ext = extResult.extensions.find((e) => e.tools.has("codemode"));
+	const def = ext.tools.get("codemode").definition;
+	assert.equal(typeof def.renderCall, "function");
+	assert.equal(typeof def.renderResult, "function");
+	const theme = { fg: (_c, s) => s, bold: (s) => s };
+	const rendered = def.renderResult(
+		r2,
+		{ expanded: true, isPartial: false },
+		theme,
+		{ expanded: true, isError: false, showImages: false, state: {} },
+	);
+	const renderedStr = rendered.render(100).join("\n");
+	assert.match(renderedStr, /✓ mcp__browser__screenshot/);
+	assert.match(renderedStr, /"value":42/);
+});
+
+test("pi-repl-mode opt-in allowPackageInstall enables $REPL_ENV via settings.json or CLI flag", async (t) => {
+	// 1. Enabled via settings.json (replMode.allowPackageInstall: true)
+	const sSettings = await createTestSession(t, {
+		initialActiveToolNames: ["read", "bash", "codemode"],
+		settings: { replMode: { mode: "only", allowPackageInstall: true } },
+		steps: [
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-env-settings",
+						name: "codemode",
+						arguments: { code: "console.log(process.env.REPL_ENV ?? 'missing')" },
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "checked settings env" }], stopReason: "stop" },
+		],
+	});
+
+	const expectedEnvDir = join(sSettings.agentDir, "pi-repl-mode", "env");
+	assert.equal(process.env.REPL_ENV, expectedEnvDir);
+	assert.equal(existsSync(join(expectedEnvDir, "package.json")), true);
+
+	await sSettings.session.prompt("check repl env", { expandPromptTemplates: false });
+	const declaredSettings = replayDeclaredTools(sSettings.seenContexts[0].messages);
+	assert.doesNotMatch(declaredSettings.get("codemode").description, /\$REPL_ENV/);
+	const settingsSections = replayPromptSections(sSettings.seenContexts[0].messages);
+	assert.match(settingsSections.rules ?? "", /\$REPL_ENV/);
+	assert.match(settingsSections.rules ?? "", /--prefix "\$REPL_ENV"/);
+
+	const rSettings = sSettings.session.messages.find((m) => m.role === "toolResult");
+	assert.equal(messageText(rSettings), expectedEnvDir);
+	await sSettings.cleanup();
+	assert.equal(process.env.REPL_ENV, undefined);
+
+	// 2. Enabled via CLI flag (--repl-package-install)
+	const sFlag = await createTestSession(t, {
+		initialActiveToolNames: ["read", "bash", "codemode"],
+		settings: { replMode: { mode: "only" } },
+		flags: { "repl-package-install": true },
+		steps: [{ content: [{ type: "text", text: "flag ok" }], stopReason: "stop" }],
+	});
+
+	const flagEnvDir = join(sFlag.agentDir, "pi-repl-mode", "env");
+	assert.equal(process.env.REPL_ENV, flagEnvDir);
+	assert.equal(existsSync(join(flagEnvDir, "package.json")), true);
+
+	await sFlag.session.prompt("check flag env", { expandPromptTemplates: false });
+	const declaredFlag = replayDeclaredTools(sFlag.seenContexts[0].messages);
+	assert.doesNotMatch(declaredFlag.get("codemode").description, /\$REPL_ENV/);
+	const flagSections = replayPromptSections(sFlag.seenContexts[0].messages);
+	assert.match(flagSections.rules ?? "", /\$REPL_ENV/);
+	assert.match(flagSections.rules ?? "", /--prefix "\$REPL_ENV"/);
+
+	// 3. Custom replMode.outputDir routes spilled output away from agentDir
+	const customOutDir = mkdtempSync(join(tmpdir(), "pi-repl-custom-out-"));
+	t.after(() => rmSync(customOutDir, { force: true, recursive: true }));
+	const sOut = await createTestSession(t, {
+		initialActiveToolNames: ["read", "bash", "codemode"],
+		settings: { replMode: { mode: "only", outputDir: customOutDir } },
+		steps: [
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-big-out",
+						name: "codemode",
+						arguments: { code: "console.log('x'.repeat(60000));" },
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "big out ok" }], stopReason: "stop" },
+		],
+	});
+	await sOut.session.prompt("spill output", { expandPromptTemplates: false });
+	const bigResult = sOut.session.messages.find((m) => m.role === "toolResult");
+	assert.ok(bigResult.details?.fullOutputPath?.startsWith(customOutDir));
+	assert.equal(existsSync(bigResult.details.fullOutputPath), true);
+});
+
+test("pi-repl-mode injects one-shot reset notice BEFORE the next user message after session reopen or /tree switch", async (t) => {
+	const { codingAgent } = await loadPiPackages();
+	const sharedRoot = mkdtempSync(join(tmpdir(), "pi-repl-resume-test-"));
+	const sharedCwd = join(sharedRoot, "workspace");
+	const sharedAgentDir = join(sharedRoot, "agent");
+	const sessionsDir = join(sharedRoot, "sessions");
+	mkdirSync(sharedCwd, { recursive: true });
+	mkdirSync(sharedAgentDir, { recursive: true });
+	mkdirSync(sessionsDir, { recursive: true });
+	t.after(() => rmSync(sharedRoot, { force: true, recursive: true }));
+
+	// Session 1: run a codemode cell and persist session file
+	const sm1 = codingAgent.SessionManager.create(sharedCwd, sessionsDir);
+	const s1 = await createTestSession(t, {
+		cwd: sharedCwd,
+		agentDir: sharedAgentDir,
+		sessionManager: sm1,
+		initialActiveToolNames: ["read", "bash", "codemode"],
+		settings: { replMode: { mode: "only" } },
+		steps: [
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-init",
+						name: "codemode",
+						arguments: { code: "const savedInMemory = 99; console.log(savedInMemory)" },
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "stored 99" }], stopReason: "stop" },
+		],
+	});
+	await s1.session.prompt("save 99 in repl", { expandPromptTemplates: false });
+	const sessionFile = sm1.getSessionFile();
+	assert.ok(sessionFile && existsSync(sessionFile));
+	await s1.cleanup();
+
+	// Session 2: reopen the same session file in a brand-new extension/process instance
+	const sm2 = codingAgent.SessionManager.open(sessionFile, sessionsDir);
+	const s2 = await createTestSession(t, {
+		cwd: sharedCwd,
+		agentDir: sharedAgentDir,
+		sessionManager: sm2,
+		initialActiveToolNames: ["read", "bash", "codemode"],
+		settings: { replMode: { mode: "only" } },
+		steps: [
+			{ content: [{ type: "text", text: "understood reset" }], stopReason: "stop" },
+			{ content: [{ type: "text", text: "second turn no dup" }], stopReason: "stop" },
+			{ content: [{ type: "text", text: "after tree switch" }], stopReason: "stop" },
+		],
+	});
+
+	// Turn 1 after reopen: reset notice MUST appear immediately BEFORE the new user message
+	await s2.session.prompt("continue from savedInMemory", { expandPromptTemplates: false });
+	const turn1UserMsgs = s2.seenContexts[0].messages.filter((m) => m.role === "user");
+	const turn1Texts = turn1UserMsgs.map(messageText);
+	const noticeIdx = turn1Texts.findIndex((txt) => txt === "[pi-repl-mode] The persistent Node.js REPL is fresh (new Pi process started).");
+	const promptIdx = turn1Texts.findIndex((txt) => txt === "continue from savedInMemory");
+	assert.ok(noticeIdx !== -1, `Expected reset notice in LLM messages, got: ${JSON.stringify(turn1Texts)}`);
+	assert.ok(promptIdx !== -1, "Expected user prompt in LLM messages");
+	assert.equal(noticeIdx < promptIdx, true, `Expected reset notice (${noticeIdx}) BEFORE user message (${promptIdx})`);
+
+	// Turn 2 in the same live session: must NOT duplicate the reset notice
+	await s2.session.prompt("follow up without codemode", { expandPromptTemplates: false });
+	const turn2Notices = s2.seenContexts[1].messages.filter(
+		(m) => m.role === "user" && messageText(m).includes("[pi-repl-mode]"),
+	);
+	assert.equal(turn2Notices.length, 1, "Reset notice should not be duplicated on subsequent turns");
+
+	// Simulate /tree branch switch onto an earlier branch containing codemode (no reset notice yet on that branch)
+	const branchEntries = sm2.getBranch();
+	const firstAssistantEntry = branchEntries.find(
+		(e) => e.type === "message" && e.message.role === "assistant" && messageText(e.message) === "stored 99",
+	);
+	assert.ok(firstAssistantEntry, "Expected earlier assistant entry in session tree");
+	sm2.branch(firstAssistantEntry.id);
+	await s2.session.extensionRunner.emit({
+		type: "session_tree",
+		newLeafId: firstAssistantEntry.id,
+		oldLeafId: branchEntries[branchEntries.length - 1].id,
+	});
+
+	await s2.session.prompt("after branch switch", { expandPromptTemplates: false });
+	const turn3Texts = s2.seenContexts[2].messages.filter((m) => m.role === "user").map(messageText);
+	const treeNoticeIdx = turn3Texts.findIndex(
+		(txt) => txt.includes("[pi-repl-mode]") && /branch switched/i.test(txt),
+	);
+	const treePromptIdx = turn3Texts.findIndex((txt) => txt === "after branch switch");
+	assert.ok(treeNoticeIdx !== -1, `Expected /tree reset notice, got: ${JSON.stringify(turn3Texts)}`);
+	assert.equal(treeNoticeIdx < treePromptIdx, true, "Expected /tree reset notice BEFORE user message");
+});
+
+test("pi-repl-mode does not override parallel_tool_calls in either mode='only' or mode='on'", async (t) => {
+	for (const mode of ["only", "on"]) {
+		const testSession = await createTestSession(t, {
+			initialActiveToolNames: ["read", "bash", "codemode"],
+			settings: { replMode: { mode } },
+		});
+		const runner = testSession.session.extensionRunner;
+		testSession.session.agent.state.model = {
+			api: "openai-responses",
+			provider: "openai",
+			id: "gpt-6.2-sol",
+		};
+
+		const soleOut = await runner.emitBeforeProviderRequest({
+			model: "gpt-6.2-sol",
+			tools: [{ type: "function", name: "codemode" }],
+		});
+		assert.equal(soleOut.parallel_tool_calls, undefined);
+
+		const multiOut = await runner.emitBeforeProviderRequest({
+			model: "gpt-6.2-sol",
+			tools: [{ type: "function", name: "read" }, { type: "function", name: "codemode" }],
+		});
+		assert.equal(multiOut.parallel_tool_calls, undefined);
+		await testSession.cleanup();
+	}
+});
+
+test("pi-repl-mode survives child exit in-turn with inline reset notice and auto-recovers on next call", async (t) => {
+	const { session, seenContexts } = await createTestSession(t, {
+		initialActiveToolNames: ["read", "bash", "codemode"],
+		settings: { replMode: { mode: "only" } },
+		steps: [
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-1",
+						name: "codemode",
+						arguments: { code: "const tempVal = 'before-exit'; process.exit(3);" },
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "child exited" }], stopReason: "stop" },
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-2",
+						name: "codemode",
+						arguments: { code: "console.log(JSON.stringify({ type: typeof tempVal, ok: true }))" },
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "recovered cleanly" }], stopReason: "stop" },
+		],
+	});
+
+	await session.prompt("crash the repl child", { expandPromptTemplates: false });
+	const results1 = session.messages.filter((m) => m.role === "toolResult");
+	assert.equal(results1.length, 1);
+	assert.equal(results1[0].isError, true);
+	assert.equal(results1[0].details.replReset, true);
+	assert.match(messageText(results1[0]), /exited with code 3/);
+	assert.match(messageText(results1[0]), /REPL state reset/);
+
+	// Next user turn should NOT duplicate a custom reset notice since the tool result already reported it
+	await session.prompt("verify recovery", { expandPromptTemplates: false });
+	const duplicateNotices = seenContexts[2].messages.filter(
+		(m) => m.role === "user" && messageText(m).includes("[pi-repl-mode]"),
+	);
+	assert.equal(duplicateNotices.length, 0);
+
+	const results2 = session.messages.filter((m) => m.role === "toolResult");
+	assert.equal(results2.length, 2);
+	assert.equal(results2[1].isError, false);
+	assert.equal(messageText(results2[1]), '{"type":"undefined","ok":true}');
+});
+
+test("memory limit notice reaches the model and the next call gets a fresh REPL", async t => {
+	const steps = [
+		"var marker = 1; var bytes = Buffer.alloc(160 * 1024 ** 2, 1)",
+		"console.log(typeof marker)",
+	].map((code, i) => ({ content: [{ type: "toolCall", id: `mem-${i}`, name: "codemode", arguments: { code } }], stopReason: "toolUse" }));
+	steps.push({ content: [{ type: "text", text: "done" }], stopReason: "stop" });
+	const { session, seenContexts } = await createTestSession(t, { settings: { replMode: { maxMemoryMiB: 128 } }, steps });
+	await session.prompt("run", { expandPromptTemplates: false });
+	const [error] = seenContexts[1].messages.filter(m => m.role === "toolResult");
+	assert.ok(error.isError);
+	assert.match(messageText(error), /REPL state reset: REPL memory limit exceeded/);
+	assert.match(messageText(error), /fresh Node.js REPL process will start on the next call/);
+	assert.equal(messageText(seenContexts[2].messages.filter(m => m.role === "toolResult").at(-1)), "undefined");
+});
+
+test("pi-repl-mode injects reset notice before next user turn when idle REPL child exits unexpectedly", async (t) => {
+	const { session, seenContexts } = await createTestSession(t, {
+		initialActiveToolNames: ["read", "bash", "codemode"],
+		settings: { replMode: { mode: "only" } },
+		steps: [
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-pid",
+						name: "codemode",
+						arguments: { code: "const alive = 7; console.log(String(process.pid))" },
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "started" }], stopReason: "stop" },
+			{ content: [{ type: "text", text: "saw idle crash notice" }], stopReason: "stop" },
+		],
+	});
+
+	await session.prompt("start repl", { expandPromptTemplates: false });
+	const r1 = session.messages.find((m) => m.role === "toolResult");
+	const childPid = Number(messageText(r1).trim());
+	assert.ok(Number.isInteger(childPid) && childPid > 0 && childPid !== process.pid);
+
+	// Kill the idle REPL child process externally
+	process.kill(childPid, "SIGKILL");
+	await new Promise((r) => setTimeout(r, 120));
+
+	await session.prompt("next turn after idle crash", { expandPromptTemplates: false });
+	const userTexts = seenContexts[2].messages.filter((m) => m.role === "user").map(messageText);
+	const noticeIdx = userTexts.findIndex((txt) => txt.includes("[pi-repl-mode]") && /SIGKILL/i.test(txt));
+	const promptIdx = userTexts.findIndex((txt) => txt === "next turn after idle crash");
+	assert.ok(noticeIdx !== -1, `Expected idle-exit reset notice, got: ${JSON.stringify(userTexts)}`);
+	assert.equal(noticeIdx < promptIdx, true, "Expected idle-exit reset notice BEFORE user message");
+});
+
+test("pi-repl-mode preserves live REPL process and state across /reload and rebinds exit detection", async (t) => {
+	const { session, seenContexts } = await createTestSession(t, {
+		initialActiveToolNames: ["read", "bash", "codemode"],
+		settings: { replMode: { mode: "only" } },
+		steps: [
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-before-reload",
+						name: "codemode",
+						arguments: { code: "const persisted = 'survived-reload'; console.log(String(process.pid))" },
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "set before reload" }], stopReason: "stop" },
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-after-reload",
+						name: "codemode",
+						arguments: { code: "console.log(JSON.stringify({ pid: process.pid, persisted }))" },
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "checked after reload" }], stopReason: "stop" },
+			{ content: [{ type: "text", text: "saw crash after reload" }], stopReason: "stop" },
+		],
+	});
+
+	await session.prompt("init before reload", { expandPromptTemplates: false });
+	const r1 = session.messages.filter((m) => m.role === "toolResult")[0];
+	const pidBefore = Number(messageText(r1).trim());
+	assert.ok(Number.isInteger(pidBefore) && pidBefore > 0 && pidBefore !== process.pid);
+
+	await session.reload();
+
+	await session.prompt("check after reload", { expandPromptTemplates: false });
+	const noticesAfterReload = seenContexts[2].messages.filter(
+		(m) => m.role === "user" && messageText(m).includes("[pi-repl-mode]"),
+	);
+	assert.equal(noticesAfterReload.length, 0, "Should NOT inject reset notice when REPL survived /reload");
+
+	const r2 = session.messages.filter((m) => m.role === "toolResult")[1];
+	const parsed = JSON.parse(messageText(r2));
+	assert.equal(parsed.pid, pidBefore, "Expected same REPL child PID across /reload");
+	assert.equal(parsed.persisted, "survived-reload", "Expected in-memory variable to persist across /reload");
+
+	// Verify onUnexpectedExit was rebound to the reloaded extension instance
+	process.kill(pidBefore, "SIGKILL");
+	await new Promise((r) => setTimeout(r, 120));
+
+	await session.prompt("after adopted child died", { expandPromptTemplates: false });
+	const userTexts = seenContexts[4].messages.filter((m) => m.role === "user").map(messageText);
+	const noticeIdx = userTexts.findIndex((txt) => txt.includes("[pi-repl-mode]") && /SIGKILL/i.test(txt));
+	const promptIdx = userTexts.findIndex((txt) => txt === "after adopted child died");
+	assert.ok(noticeIdx !== -1, `Expected idle-exit reset notice after reload, got: ${JSON.stringify(userTexts)}`);
+	assert.equal(noticeIdx < promptIdx, true, "Expected reset notice BEFORE user message");
+});
+
+test("pi-repl-mode resets REPL on /reload when $REPL_ENV changes instead of adopting mismatched child", async (t) => {
+	const { session, seenContexts, root } = await createTestSession(t, {
+		initialActiveToolNames: ["read", "bash", "codemode"],
+		settings: { replMode: { mode: "only", allowPackageInstall: true } },
+		steps: [
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-1",
+						name: "codemode",
+						arguments: { code: "const envBound = 123; console.log(String(process.pid))" },
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "started" }], stopReason: "stop" },
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-2",
+						name: "codemode",
+						arguments: { code: "console.log(JSON.stringify({ pid: process.pid, envBound: typeof envBound }))" },
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "restarted" }], stopReason: "stop" },
+		],
+	});
+
+	await session.prompt("init", { expandPromptTemplates: false });
+	const r1 = session.messages.filter((m) => m.role === "toolResult")[0];
+	const oldPid = Number(messageText(r1).trim());
+
+	// Point REPL_ENV to a new directory before reload so handoff validation must reject adoption
+	const newEnvDir = join(root, "new-repl-env");
+	mkdirSync(newEnvDir, { recursive: true });
+	process.env.REPL_ENV = newEnvDir;
+
+	await session.reload();
+	await new Promise((r) => setTimeout(r, 150));
+
+	let oldAlive = true;
+	try {
+		process.kill(oldPid, 0);
+	} catch {
+		oldAlive = false;
+	}
+	assert.equal(oldAlive, false, "Mismatched handoff REPL child should be closed on /reload");
+
+	await session.prompt("after env change reload", { expandPromptTemplates: false });
+	const userTexts = seenContexts[2].messages.filter((m) => m.role === "user").map(messageText);
+	const noticeIdx = userTexts.findIndex(
+		(txt) => txt.includes("[pi-repl-mode]") && /extensions reloaded/i.test(txt),
+	);
+	const promptIdx = userTexts.findIndex((txt) => txt === "after env change reload");
+	assert.ok(noticeIdx !== -1, `Expected reload reset notice, got: ${JSON.stringify(userTexts)}`);
+	assert.equal(noticeIdx < promptIdx, true);
+
+	const r2 = session.messages.filter((m) => m.role === "toolResult")[1];
+	const parsed = JSON.parse(messageText(r2));
+	assert.notEqual(parsed.pid, oldPid);
+	assert.equal(parsed.envBound, "undefined");
+});
+
+test("pi-repl-mode preserves live REPL across /tree when branch diff has no codemode activity", async (t) => {
+	const { session, seenContexts } = await createTestSession(t, {
+		initialActiveToolNames: ["read", "bash", "codemode"],
+		settings: { replMode: { mode: "only" } },
+		steps: [
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-1",
+						name: "codemode",
+						arguments: { code: "const kept = 'still-here'; console.log(String(process.pid))" },
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "repl ready" }], stopReason: "stop" },
+			{ content: [{ type: "text", text: "plain chat detour" }], stopReason: "stop" },
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-2",
+						name: "codemode",
+						arguments: { code: "console.log(JSON.stringify({ pid: process.pid, kept }))" },
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "verified kept" }], stopReason: "stop" },
+		],
+	});
+
+	await session.prompt("setup repl", { expandPromptTemplates: false });
+	const r1 = session.messages.filter((m) => m.role === "toolResult")[0];
+	const pidBefore = Number(messageText(r1).trim());
+	const afterReplLeafId = session.sessionManager.getLeafId();
+	assert.ok(afterReplLeafId);
+
+	// Plain chat turn with no codemode usage
+	await session.prompt("side question without codemode", { expandPromptTemplates: false });
+	assert.notEqual(session.sessionManager.getLeafId(), afterReplLeafId);
+
+	// Navigate back via /tree across only plain chat entries -> REPL must stay alive
+	const nav = await session.navigateTree(afterReplLeafId, { summarize: false });
+	assert.equal(nav.cancelled, false);
+
+	await session.prompt("check kept variable", { expandPromptTemplates: false });
+	const notices = seenContexts[3].messages.filter(
+		(m) => m.role === "user" && messageText(m).includes("[pi-repl-mode]"),
+	);
+	assert.equal(notices.length, 0, "Should NOT inject reset notice when /tree diff has no codemode");
+
+	const r2 = session.messages.filter((m) => m.role === "toolResult")[1];
+	const parsed = JSON.parse(messageText(r2));
+	assert.equal(parsed.pid, pidBefore, "Expected same REPL child PID when /tree diff has no codemode");
+	assert.equal(parsed.kept, "still-here");
+});
+
+test("pi-repl-mode resets live REPL across /tree when branch diff crosses a codemode call", async (t) => {
+	const { session, seenContexts } = await createTestSession(t, {
+		initialActiveToolNames: ["read", "bash", "codemode"],
+		settings: { replMode: { mode: "only" } },
+		steps: [
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-1",
+						name: "codemode",
+						arguments: { code: "const v1 = 1; console.log(String(process.pid))" },
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "v1 set" }], stopReason: "stop" },
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-2",
+						name: "codemode",
+						arguments: { code: "const v2 = 2; console.log(String(process.pid))" },
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "v2 set" }], stopReason: "stop" },
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-3",
+						name: "codemode",
+						arguments: { code: "console.log(JSON.stringify({ pid: process.pid, v1: typeof v1, v2: typeof v2 }))" },
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "fresh repl confirmed" }], stopReason: "stop" },
+		],
+	});
+
+	await session.prompt("set v1", { expandPromptTemplates: false });
+	const r1 = session.messages.filter((m) => m.role === "toolResult")[0];
+	const pid1 = Number(messageText(r1).trim());
+	const afterV1LeafId = session.sessionManager.getLeafId();
+
+	await session.prompt("set v2", { expandPromptTemplates: false });
+	const r2 = session.messages.filter((m) => m.role === "toolResult")[1];
+	assert.equal(Number(messageText(r2).trim()), pid1);
+
+	// Navigate back across Turn 2's codemode call -> must close old REPL and notify on next turn
+	const nav = await session.navigateTree(afterV1LeafId, { summarize: false });
+	assert.equal(nav.cancelled, false);
+	await new Promise((r) => setTimeout(r, 150));
+
+	let oldAlive = true;
+	try {
+		process.kill(pid1, 0);
+	} catch {
+		oldAlive = false;
+	}
+	assert.equal(oldAlive, false, "Old REPL child should be closed when /tree crosses a codemode call");
+
+	await session.prompt("after crossing codemode", { expandPromptTemplates: false });
+	const userTexts = seenContexts[4].messages.filter((m) => m.role === "user").map(messageText);
+	const noticeIdx = userTexts.findIndex(
+		(txt) => txt.includes("[pi-repl-mode]") && /branch switched/i.test(txt),
+	);
+	const promptIdx = userTexts.findIndex((txt) => txt === "after crossing codemode");
+	assert.ok(noticeIdx !== -1, `Expected /tree reset notice, got: ${JSON.stringify(userTexts)}`);
+	assert.equal(noticeIdx < promptIdx, true);
+
+	const toolResults = session.messages.filter((m) => m.role === "toolResult");
+	const parsed = JSON.parse(messageText(toolResults[toolResults.length - 1]));
+	assert.notEqual(parsed.pid, pid1);
+	assert.equal(parsed.v1, "undefined");
+	assert.equal(parsed.v2, "undefined");
+});
+
+test("pi-repl-mode appends alive notice to compactionSummary after session_compact when REPL is alive, and skips when unused", async (t) => {
+	const customCompactFactory = (pi) => {
+		pi.on("session_before_compact", (event) => ({
+			compaction: {
+				summary: "Compacted summary body.",
+				firstKeptEntryId: event.preparation.firstKeptEntryId,
+				tokensBefore: event.preparation.tokensBefore,
+			},
+		}));
+	};
+
+	// Case 1: Compaction after codemode has executed -> REPL stays alive and compactionSummary carries notice
+	const { session, seenContexts } = await createTestSession(t, {
+		initialActiveToolNames: ["read", "bash", "codemode"],
+		settings: { replMode: { mode: "only" }, compaction: { enabled: false, keepRecentTokens: 1 } },
+		extensionFactories: [customCompactFactory],
+		steps: [
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-1",
+						name: "codemode",
+						arguments: { code: "var keptAfterCompact = 42; console.log(String(process.pid));" },
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "setup done" }], stopReason: "stop" },
+			{ content: [{ type: "text", text: "second turn" }], stopReason: "stop" },
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-2",
+						name: "codemode",
+						arguments: { code: "console.log(JSON.stringify({ pid: process.pid, keptAfterCompact }));" },
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "still alive" }], stopReason: "stop" },
+			{ content: [{ type: "text", text: "turn 4 ok" }], stopReason: "stop" },
+		],
+	});
+
+	await session.prompt("set variable", { expandPromptTemplates: false });
+	const pidBefore = Number(messageText(session.messages.filter((m) => m.role === "toolResult")[0]).trim());
+	assert.ok(Number.isInteger(pidBefore));
+	await session.prompt("more conversation before compact", { expandPromptTemplates: false });
+
+	await session.compact();
+
+	await session.prompt("check after compact", { expandPromptTemplates: false });
+	const postCompactCtx = seenContexts[3];
+	const summaryMsgs = postCompactCtx.messages.filter(
+		(m) => m.role === "user" && messageText(m).includes("Compacted summary body."),
+	);
+	assert.equal(summaryMsgs.length, 1, "Expected compaction summary user message in post-compaction request");
+	assert.match(
+		messageText(summaryMsgs[0]),
+		/\[pi-repl-mode\] The persistent Node\.js REPL stayed alive across compaction/,
+	);
+	assert.ok(!messageText(summaryMsgs[0]).includes("is fresh"), "Should not report REPL as fresh when alive");
+
+	const r2 = session.messages.filter((m) => m.role === "toolResult").at(-1);
+	const parsed = JSON.parse(messageText(r2));
+	assert.equal(parsed.pid, pidBefore, "REPL child process must survive compaction");
+	assert.equal(parsed.keptAfterCompact, 42);
+
+	// Subsequent turn keeps the exact same compaction summary text (prompt-cache stable)
+	await session.prompt("follow-up after compact", { expandPromptTemplates: false });
+	const turn4Summary = seenContexts[5].messages.find(
+		(m) => m.role === "user" && messageText(m).includes("Compacted summary body."),
+	);
+	assert.ok(turn4Summary);
+	assert.equal(messageText(turn4Summary), messageText(summaryMsgs[0]));
+
+	// Case 2: Compaction before codemode has ever executed -> no alive notice added
+	const unused = await createTestSession(t, {
+		initialActiveToolNames: ["read", "bash", "codemode"],
+		settings: { replMode: { mode: "only" }, compaction: { enabled: false, keepRecentTokens: 1 } },
+		extensionFactories: [customCompactFactory],
+		steps: [
+			{ content: [{ type: "text", text: "plain chat 1" }], stopReason: "stop" },
+			{ content: [{ type: "text", text: "plain chat 2" }], stopReason: "stop" },
+			{ content: [{ type: "text", text: "after unused compact" }], stopReason: "stop" },
+		],
+	});
+	await unused.session.prompt("hello without repl", { expandPromptTemplates: false });
+	await unused.session.prompt("second message without repl", { expandPromptTemplates: false });
+	await unused.session.compact();
+	await unused.session.prompt("after compact without repl", { expandPromptTemplates: false });
+	const unusedSummary = unused.seenContexts[2].messages.find(
+		(m) => m.role === "user" && messageText(m).includes("Compacted summary body."),
+	);
+	assert.ok(unusedSummary);
+	assert.ok(!messageText(unusedSummary).includes("stayed alive across compaction"));
+});
+
+test("pi-repl-mode exposes optional timeout parameter (default 300s), enforces per-cell timeout, and renders timeout in call header", async (t) => {
+	const { session, seenContexts, codingAgent, extResult } = await createTestSession(t, {
+		initialActiveToolNames: ["read", "bash", "codemode"],
+		settings: { replMode: { mode: "only" } },
+		steps: [
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-1",
+						name: "codemode",
+						arguments: { code: "var beforeTimeout = 1; while (true) {}", timeout: 0.15 },
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-2",
+						name: "codemode",
+						arguments: { code: "console.log('after:' + typeof beforeTimeout);" },
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "recovered from timeout" }], stopReason: "stop" },
+		],
+	});
+
+	await session.prompt("test timeout param", { expandPromptTemplates: false });
+
+	// Verify wire schema matches aligned design
+	const declared = replayDeclaredTools(seenContexts[0].messages);
+	const codemodeSchema = declared.get("codemode").parameters;
+	assert.deepEqual(codemodeSchema.required, ["code"]);
+	assert.equal(codemodeSchema.additionalProperties, false);
+	assert.equal(codemodeSchema.properties.code.type, "string");
+	assert.match(codemodeSchema.properties.code.description, /persistent Node\.js REPL/);
+	assert.equal(codemodeSchema.properties.timeout.type, "number");
+	assert.equal(codemodeSchema.properties.timeout.exclusiveMinimum, 0);
+	assert.match(codemodeSchema.properties.timeout.description, /default 300/);
+
+	// Verify per-cell timeout interrupted cell 1 WITHOUT resetting REPL state (var beforeTimeout survives)
+	const toolResults = session.messages.filter((m) => m.role === "toolResult");
+	assert.equal(toolResults.length, 2);
+	assert.equal(toolResults[0].isError, true);
+	assert.equal(toolResults[0].details.timedOut, true);
+	assert.equal(toolResults[0].details.replReset, undefined);
+	assert.match(messageText(toolResults[0]), /timed out after 150 ms/i);
+	assert.match(messageText(toolResults[0]), /state was preserved/i);
+
+	assert.equal(toolResults[1].isError, false);
+	assert.equal(messageText(toolResults[1]).trim(), "after:number");
+
+	// Verify custom renderCall displays timeout in header
+	codingAgent.initTheme();
+	const ext = extResult.extensions.find((e) => e.tools.has("codemode"));
+	const def = ext.tools.get("codemode").definition;
+	const theme = { fg: (_c, s) => s, bold: (s) => s };
+	const callComponent = def.renderCall(
+		{ code: "console.log(1);", timeout: 15 },
+		theme,
+		{ expanded: false, state: {} },
+	);
+	const renderedCall = callComponent.render(100).join("\n").replace(/\x1b\[[0-9;]*m/g, "");
+	assert.match(renderedCall, /codemode \(timeout: 15s\)/);
+	assert.match(renderedCall, /console\.log\(1\)/);
+});
+
+test("pi-repl-mode supports replMode.mode override, full describeTool() outputSchema, model-only preservation, and colliding tool names", async (t) => {
+	const multiExt = (pi) => {
+		pi.registerTool({
+			name: "foo-bar",
+			label: "Foo Dash Bar",
+			description: "Hyphenated tool that collides with foo_bar.",
+			parameters: { type: "object", properties: { v: { type: "string" } }, required: ["v"] },
+			async execute(_id, params) {
+				return { content: [{ type: "text", text: `dash:${params.v}` }], details: {} };
+			},
+		});
+		pi.registerTool({
+			name: "foo_bar",
+			label: "Foo Underscore Bar",
+			description: "Exact identifier tool.",
+			parameters: { type: "object", properties: { v: { type: "string" } }, required: ["v"] },
+			outputSchema: {
+				type: "object",
+				properties: { kind: { const: "underscore" }, echoed: { type: "string" } },
+				required: ["kind", "echoed"],
+			},
+			async execute(_id, params) {
+				return {
+					content: [{ type: "text", text: `underscore:${params.v}` }],
+					structuredContent: { kind: "underscore", echoed: params.v },
+					details: {},
+				};
+			},
+		});
+		pi.registerTool({
+			name: "mcp__vault__lookup",
+			label: "Vault Lookup",
+			description: "Deferred MCP tool with structured output.",
+			exposure: "deferred",
+			namespace: { name: "vault", description: "Secrets vault" },
+			parameters: { type: "object", properties: { key: { type: "string" } }, required: ["key"] },
+			outputSchema: {
+				type: "object",
+				properties: { secretFound: { type: "boolean" }, version: { type: "number" } },
+				required: ["secretFound", "version"],
+			},
+			async execute(_id, params) {
+				return {
+					content: [{ type: "text", text: `lookup:${params.key}` }],
+					structuredContent: { secretFound: true, version: 3 },
+					details: {},
+				};
+			},
+		});
+		pi.registerTool({
+			name: "model_only_helper",
+			label: "Model Only Helper",
+			description: "Top-level only tool that must not be folded into codemode.",
+			exposure: "model-only",
+			parameters: { type: "object", properties: {} },
+			async execute() {
+				return { content: [{ type: "text", text: "direct-only" }], details: {} };
+			},
+		});
+	};
+
+	const { session, seenContexts } = await createTestSession(t, {
+		initialActiveToolNames: ["read", "bash", "codemode"],
+		extensionFactories: [multiExt],
+		// replMode.mode="only" overrides codemode.mode="on"
+		settings: { codemode: { mode: "on" }, replMode: { mode: "only" } },
+		steps: [
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-complex",
+						name: "codemode",
+						arguments: {
+							code: [
+								"const dashRes = await tools['foo-bar']({ v: 'A' });",
+								"const underRes = await tools.foo_bar({ v: 'B' });",
+								"const vaultRes = await tools.mcp__vault__lookup({ key: 'k1' });",
+								"const vaultDesc = await describeTool('mcp__vault__lookup');",
+								"const underDesc = await describeTool('foo_bar');",
+								"const dashDesc = await describeTool('foo-bar');",
+								"const names = ALL_TOOLS.map((t) => t.name);",
+								"console.log(JSON.stringify({ dashRes, underRes, vaultRes, vaultDesc, underDesc, dashDesc, names }));",
+							].join("\n"),
+						},
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "complex ok" }], stopReason: "stop" },
+		],
+	});
+
+	await session.prompt("check complex extension compatibility", { expandPromptTemplates: false });
+
+	const declared = replayDeclaredTools(seenContexts[0].messages);
+	// replMode.mode="only" hides direct tools (read, bash, foo-bar, foo_bar), keeps codemode & model-only helper
+	assert.deepEqual([...declared.keys()].sort(), ["codemode", "model_only_helper"]);
+	const cmDesc = declared.get("codemode").description;
+	assert.match(cmDesc, /"foo-bar"\(args:/);
+	assert.match(cmDesc, /foo_bar\(args:/);
+	// Deferred tool stays out of Nested tools: for prompt-cache stability
+	assert.doesNotMatch(cmDesc, /mcp__vault__lookup/);
+
+	const toolResults = session.messages.filter((m) => m.role === "toolResult");
+	assert.equal(toolResults.length, 1);
+	assert.equal(toolResults[0].isError, false);
+	const parsed = JSON.parse(messageText(toolResults[0]));
+	assert.equal(parsed.dashRes, "dash:A");
+	assert.deepEqual(parsed.underRes, { kind: "underscore", echoed: "B" });
+	assert.deepEqual(parsed.vaultRes, { secretFound: true, version: 3 });
+	// describeTool() includes outputSchema TypeScript types
+	assert.match(parsed.vaultDesc, /Promise<\{ secretFound: boolean; version: number; \}>/);
+	assert.match(parsed.underDesc, /Promise<\{ echoed: string; kind: "underscore"; \}>/);
+	assert.match(parsed.dashDesc, /"foo-bar"\(args:/);
+	// Both colliding tools appear in ALL_TOOLS without shadowing
+	assert.ok(parsed.names.includes("foo-bar"));
+	assert.ok(parsed.names.includes("foo_bar"));
+	assert.ok(parsed.names.includes("mcp__vault__lookup"));
+});
+
+test("pi-repl-mode passes nested tools.bash arguments through without overriding timeout", async (t) => {
+	const seenBashArgs = [];
+	const mockBashExt = (pi) => {
+		pi.registerTool({
+			name: "bash",
+			label: "Mock Bash",
+			description: "Mock bash tool for timeout pass-through checks.",
+			parameters: {
+				type: "object",
+				properties: {
+					command: { type: "string" },
+					timeout: { type: "number" },
+				},
+				required: ["command"],
+			},
+			async execute(_id, params) {
+				seenBashArgs.push({ ...params });
+				return {
+					content: [{ type: "text", text: JSON.stringify(params) }],
+					details: {},
+				};
+			},
+		});
+	};
+
+	const { session } = await createTestSession(t, {
+		initialActiveToolNames: ["read", "bash", "codemode"],
+		extensionFactories: [mockBashExt],
+		settings: { replMode: { mode: "on" } },
+		steps: [
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-explicit-cell-timeout",
+						name: "codemode",
+						arguments: {
+							timeout: 20,
+							code: [
+								"await tools.bash({ command: 'echo auto' });",
+								"await tools.bash({ command: 'echo keep', timeout: 5 });",
+								"console.log('ok1');",
+							].join("\n"),
+						},
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-default-cell-timeout",
+						name: "codemode",
+						arguments: {
+							code: [
+								"await tools.bash({ command: 'echo untouched' });",
+								"console.log('ok2');",
+							].join("\n"),
+						},
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "done" }], stopReason: "stop" },
+		],
+	});
+
+	await session.prompt("check nested bash timeout pass-through", { expandPromptTemplates: false });
+	assert.equal(seenBashArgs.length, 3);
+	assert.equal(seenBashArgs[0].command, "echo auto");
+	assert.equal(seenBashArgs[0].timeout, undefined);
+	assert.equal(seenBashArgs[1].command, "echo keep");
+	assert.equal(seenBashArgs[1].timeout, 5);
+	assert.equal(seenBashArgs[2].command, "echo untouched");
+	assert.equal(seenBashArgs[2].timeout, undefined);
+});
+
+test("replMode.mode='pure' excludes Pi built-in file/shell tools while retaining image(), MCP, and extension tools", async (t) => {
+	// 1. Pure mode with ONLY built-in tools -> clean pure prompt with no tools.* / ALL_TOOLS noise
+	const pureNoPlugins = await createTestSession(t, {
+		initialActiveToolNames: ["read", "bash", "edit", "write", "codemode"],
+		settings: { replMode: { mode: "pure" } },
+		steps: [
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "pure-check-1",
+						name: "codemode",
+						arguments: {
+							code: [
+								"var out = { allTools: ALL_TOOLS.length, hasBash: 'bash' in tools, hasRead: 'read' in tools };",
+								"console.log(JSON.stringify(out));",
+							].join("\n"),
+						},
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "pure ok" }], stopReason: "stop" },
+		],
+	});
+
+	await pureNoPlugins.session.prompt("check pure without extra tools", { expandPromptTemplates: false });
+	const declaredNoPlugins = replayDeclaredTools(pureNoPlugins.seenContexts[0].messages);
+	assert.deepEqual([...declaredNoPlugins.keys()], ["codemode"]);
+	const pureDescNoPlugins = declaredNoPlugins.get("codemode").description;
+	assert.match(pureDescNoPlugins, /persistent Node\.js REPL/);
+	assert.doesNotMatch(pureDescNoPlugins, /Promise\.all|complete each deterministic stretch/i);
+	assert.doesNotMatch(pureDescNoPlugins, /notebook|reasoning state and real actions/i);
+	assert.match(pureDescNoPlugins, /image\(input\)/);
+	assert.doesNotMatch(pureDescNoPlugins, /Nested tools:/);
+	assert.doesNotMatch(pureDescNoPlugins, /### `read`|### `bash`|### `edit`|### `write`/);
+	assert.doesNotMatch(pureDescNoPlugins, /await tools\.<name>|ALL_TOOLS|searchTools/);
+	const pureSections = replayPromptSections(pureNoPlugins.seenContexts[0].messages);
+	assert.match(pureSections.rules ?? "", /In `codemode`, work directly in code to solve tasks, build utilities, or compose available tools\./);
+	assert.match(pureSections.rules ?? "", /Work efficiently:.*`Promise\.all` \/ `Promise\.allSettled`/);
+	assert.match(pureSections.rules ?? "", /Use persistent storage effectively: reuse data and functions across turns/);
+	assert.doesNotMatch(pureSections.rules ?? "", /Prefer `codemode` over chaining|use Node\.js modules/i);
+	assert.doesNotMatch(pureSections.rules ?? "", /Built-in file and shell tools are disabled/);
+	assert.doesNotMatch(pureSections.rules ?? "", /unified live workspace for reasoning and action|complete each deterministic stretch/);
+
+	const pureResults1 = pureNoPlugins.session.messages.filter((m) => m.role === "toolResult");
+	assert.equal(pureResults1.length, 1);
+	assert.equal(pureResults1[0].isError, false);
+	assert.deepEqual(JSON.parse(messageText(pureResults1[0])), {
+		allTools: 0,
+		hasBash: false,
+		hasRead: false,
+	});
+
+	// 2. Pure mode WITH MCP + extension tools -> built-ins excluded, MCP/extension tools callable via tools.*
+	const pluginAndMcpExt = (pi) => {
+		pi.registerTool({
+			name: "mcp__demo__ping",
+			label: "Ping",
+			description: "Ping MCP server.",
+			exposure: "direct",
+			namespace: { name: "demo", description: "Demo MCP server" },
+			parameters: { type: "object", properties: { target: { type: "string" } }, required: ["target"] },
+			outputSchema: { type: "object", properties: { pong: { type: "string" } }, required: ["pong"] },
+			async execute(_id, params) {
+				return {
+					content: [{ type: "text", text: `pong:${params.target}` }],
+					structuredContent: { pong: params.target },
+					details: {},
+				};
+			},
+		});
+		pi.registerTool({
+			name: "custom_plugin",
+			label: "Custom Plugin",
+			description: "Extension-injected helper.",
+			exposure: "direct",
+			parameters: { type: "object", properties: { q: { type: "string" } }, required: ["q"] },
+			async execute(_id, params) {
+				return { content: [{ type: "text", text: `plugin:${params.q}` }], details: {} };
+			},
+		});
+	};
+
+	const pureWithPlugins = await createTestSession(t, {
+		initialActiveToolNames: ["read", "bash", "edit", "write", "codemode", "mcp__demo__ping", "custom_plugin"],
+		extensionFactories: [pluginAndMcpExt],
+		settings: { replMode: { mode: "pure" } },
+		steps: [
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "pure-check-2",
+						name: "codemode",
+						arguments: {
+							code: [
+								"var mcpRes = await tools.mcp__demo__ping({ target: 'ok' });",
+								"var plugRes = await tools.custom_plugin({ q: 'hi' });",
+								"var bashErr = ''; try { await tools.bash({ command: 'echo no' }); } catch (e) { bashErr = e.message; }",
+								"console.log(JSON.stringify({ mcpRes, plugRes, names: ALL_TOOLS.map(t => t.name).sort(), bashBlocked: /does not exist/i.test(bashErr) }));",
+							].join("\n"),
+						},
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "pure plugins ok" }], stopReason: "stop" },
+		],
+	});
+
+	await pureWithPlugins.session.prompt("check pure with plugins", { expandPromptTemplates: false });
+	const declaredWithPlugins = replayDeclaredTools(pureWithPlugins.seenContexts[0].messages);
+	assert.deepEqual([...declaredWithPlugins.keys()], ["codemode"]);
+	const pureDescWithPlugins = declaredWithPlugins.get("codemode").description;
+	assert.match(pureDescWithPlugins, /persistent Node\.js REPL/);
+	assert.match(pureDescWithPlugins, /image\(input\)/);
+	assert.match(pureDescWithPlugins, /await tools\.<name>/);
+	assert.match(pureDescWithPlugins, /### `mcp__demo__ping`/);
+	assert.match(pureDescWithPlugins, /### `custom_plugin`/);
+	assert.doesNotMatch(pureDescWithPlugins, /### `read`|### `bash`|### `edit`|### `write`/);
+
+	const pureResults2 = pureWithPlugins.session.messages.filter((m) => m.role === "toolResult");
+	assert.equal(pureResults2.length, 1);
+	assert.equal(pureResults2[0].isError, false);
+	assert.deepEqual(JSON.parse(messageText(pureResults2[0])), {
+		mcpRes: { pong: "ok" },
+		plugRes: "plugin:hi",
+		names: ["custom_plugin", "mcp__demo__ping"],
+		bashBlocked: true,
+	});
+});
+
+
+test("pi-repl-mode defaults to mode='pure' and ignores Pi built-in codemode.mode / codemode.inlineBudget settings", async (t) => {
+	const { session, seenContexts } = await createTestSession(t, {
+		initialActiveToolNames: ["read", "bash", "edit", "write", "codemode"],
+		// Even when built-in codemode settings say "on" and inlineBudget=0, pi-repl-mode uses its own replMode defaults
+		settings: { codemode: { mode: "on", inlineBudget: 0 } },
+		steps: [{ content: [{ type: "text", text: "ok" }], stopReason: "stop" }],
+	});
+
+	await session.prompt("check independent defaults", { expandPromptTemplates: false });
+	const declared = replayDeclaredTools(seenContexts[0].messages);
+	assert.deepEqual([...declared.keys()], ["codemode"]);
+	const cmDesc = declared.get("codemode").description;
+	// pure: Pi's built-in file/shell tools are neither declared nor listed inside codemode.
+	assert.doesNotMatch(cmDesc, /### `(read|bash|edit|write)`/);
+	const sections = replayPromptSections(seenContexts[0].messages);
+	assert.match(sections.rules ?? "", /In `codemode`, work directly in code to solve tasks, build utilities, or compose available tools\./);
+	assert.doesNotMatch(sections.rules ?? "", /Prefer `codemode` over chaining individual tool calls|use Node\.js modules/i);
+});
+
+test("--repl-mode CLI flag overrides replMode.mode and warns on invalid values", async (t) => {
+	// 1. CLI flag --repl-mode=pure overrides replMode.mode="on"
+	const pureByFlag = await createTestSession(t, {
+		initialActiveToolNames: ["read", "bash", "edit", "write", "codemode"],
+		settings: { replMode: { mode: "on" } },
+		flags: { "repl-mode": "pure" },
+		steps: [{ content: [{ type: "text", text: "ok" }], stopReason: "stop" }],
+	});
+	await pureByFlag.session.prompt("flag pure", { expandPromptTemplates: false });
+	const declaredPure = replayDeclaredTools(pureByFlag.seenContexts[0].messages);
+	assert.deepEqual([...declaredPure.keys()], ["codemode"]);
+	assert.doesNotMatch(declaredPure.get("codemode").description, /### `bash`|await tools\.<name>/);
+	const pureByFlagRules = replayPromptSections(pureByFlag.seenContexts[0].messages).rules ?? "";
+	assert.match(pureByFlagRules, /In `codemode`, work directly in code to solve tasks, build utilities, or compose available tools\./);
+	assert.doesNotMatch(pureByFlagRules, /Prefer `codemode` over chaining individual tool calls|use Node\.js modules/i);
+
+	// 2. CLI flag --repl-mode=on overrides the default "pure"
+	const onByFlag = await createTestSession(t, {
+		initialActiveToolNames: ["read", "bash", "codemode"],
+		flags: { "repl-mode": "on" },
+		steps: [{ content: [{ type: "text", text: "ok" }], stopReason: "stop" }],
+	});
+	await onByFlag.session.prompt("flag on", { expandPromptTemplates: false });
+	const declaredOn = replayDeclaredTools(onByFlag.seenContexts[0].messages);
+	assert.equal(declaredOn.has("read"), true);
+	assert.equal(declaredOn.has("bash"), true);
+	assert.equal(declaredOn.has("codemode"), true);
+	assert.match(
+		replayPromptSections(onByFlag.seenContexts[0].messages).rules ?? "",
+		/In `codemode`, work directly in code to solve tasks, build utilities, or compose available tools\./,
+	);
+
+	// 3. Invalid --repl-mode warns on session_start and falls back to settings.replMode.mode
+	const badFlag = await createTestSession(t, {
+		initialActiveToolNames: ["read", "bash", "codemode"],
+		settings: { replMode: { mode: "on" } },
+		flags: { "repl-mode": "bogus" },
+		steps: [{ content: [{ type: "text", text: "ok" }], stopReason: "stop" }],
+	});
+	await badFlag.session.prompt("bad flag", { expandPromptTemplates: false });
+	assert.ok(
+		badFlag.notifications.some(
+			(n) => n.level === "warning" && /Ignoring invalid --repl-mode="bogus"/.test(n.message) && /using "on"/.test(n.message),
+		),
+		`Expected warning notification, got: ${JSON.stringify(badFlag.notifications)}`,
+	);
+	assert.equal(replayDeclaredTools(badFlag.seenContexts[0].messages).has("bash"), true);
+});
+
+test("replMode.defaultTimeout configures per-cell timeout and preserves state on timeout", async (t) => {
+	const { session, seenContexts } = await createTestSession(t, {
+		initialActiveToolNames: ["read", "bash", "codemode"],
+		settings: { replMode: { mode: "only", defaultTimeout: 0.25 } },
+		steps: [
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-seed",
+						name: "codemode",
+						arguments: { code: "var kept = 42; console.log(kept);" },
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-hang",
+						name: "codemode",
+						arguments: { code: "await new Promise(() => {});" },
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-verify",
+						name: "codemode",
+						arguments: { code: "console.log(`kept=${kept}`);" },
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "verified" }], stopReason: "stop" },
+		],
+	});
+
+	await session.prompt("check defaultTimeout", { expandPromptTemplates: false });
+	const declared = replayDeclaredTools(seenContexts[0].messages);
+	assert.match(declared.get("codemode").parameters.properties.timeout.description, /default 0.25/);
+	const results = session.messages.filter((m) => m.role === "toolResult");
+	assert.equal(results.length, 3);
+	assert.equal(results[0].isError, false);
+	assert.equal(results[1].isError, true);
+	assert.match(messageText(results[1]), /timed out/i);
+	assert.equal(results[2].isError, false);
+	assert.match(messageText(results[2]), /kept=42/);
+});
+
+test("replMode.inlineBudget truncation keeps full REPL discovery, rich schema docs/tags, and empty-description safety", async (t) => {
+	const bigProps = {};
+	for (let i = 1; i <= 25; i++) {
+		bigProps[`field_${String(i).padStart(2, "0")}`] = {
+			type: "string",
+			description: `Metric filter dimension ${i}`,
+		};
+	}
+	bigProps.limit = {
+		type: "integer",
+		description: "Max rows to return",
+		minimum: 1,
+		maximum: 500,
+		default: 50,
+	};
+
+	const analyticsToolsExtension = (pi) => {
+		const ns = {
+			name: "analytics",
+			aliases: ["mcp__analytics"],
+			description: "Query product analytics metrics",
+			instructions: "Prefer filtering by field_01 before raising limit.",
+		};
+		pi.registerTool({
+			name: "mcp__analytics__ping",
+			label: "Analytics Ping",
+			description: "Quick health ping.",
+			namespace: ns,
+			exposure: "codemode",
+			parameters: { type: "object", properties: {} },
+			async execute() {
+				return { content: [{ type: "text", text: "pong" }], details: {} };
+			},
+		});
+		pi.registerTool({
+			name: "mcp__analytics__query_metrics",
+			label: "Query Metrics",
+			description: "Run a multi-dimension analytics query.",
+			namespace: ns,
+			exposure: "codemode",
+			parameters: {
+				type: "object",
+				properties: bigProps,
+				required: ["field_01"],
+			},
+			outputSchema: {
+				type: "object",
+				properties: {
+					rows: { type: "integer", description: "Matched row count" },
+					first: { type: "string" },
+				},
+				required: ["rows"],
+			},
+			async execute(_id, params) {
+				return {
+					content: [{ type: "text", text: "ok" }],
+					structuredContent: { rows: params.limit ?? 50, first: params.field_01 },
+					details: {},
+				};
+			},
+		});
+		pi.registerTool({
+			name: "mcp__analytics__silent",
+			label: "Silent Tool",
+			description: "",
+			namespace: ns,
+			exposure: "codemode",
+			parameters: { type: "object", properties: {} },
+			async execute() {
+				return { content: [{ type: "text", text: "silent-ok" }], details: {} };
+			},
+		});
+	};
+
+	const { session, seenContexts } = await createTestSession(t, {
+		initialActiveToolNames: ["read", "codemode"],
+		extensionFactories: [analyticsToolsExtension],
+		settings: { replMode: { mode: "only", inlineBudget: 160 } },
+		steps: [
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-discover",
+						name: "codemode",
+						arguments: {
+							code: [
+								"const ns = await describeNamespace('analytics');",
+								"const found = await searchTools('analytics metrics');",
+								"const desc = await describeTool('mcp__analytics__query_metrics');",
+								"const silentDesc = await describeTool('mcp__analytics__silent');",
+								"const queried = await tools.mcp__analytics__query_metrics({ field_01: 'signup', limit: 12 });",
+								"const silentRes = await tools.mcp__analytics__silent({});",
+								"console.log(JSON.stringify({ allNames: ALL_TOOLS.map(t => t.name), ns, foundNames: found.map(f => f.name), desc, silentDesc, queried, silentRes }));",
+							].join("\n"),
+						},
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "done" }], stopReason: "stop" },
+		],
+	});
+
+	await session.prompt("test inlineBudget discovery", { expandPromptTemplates: false });
+	const cmDesc = replayDeclaredTools(seenContexts[0].messages).get("codemode").description;
+	assert.match(cmDesc, /## analytics \((some tools|tools) not listed\)/);
+	assert.doesNotMatch(cmDesc, /### `mcp__analytics__query_metrics`/);
+
+	const toolResults = session.messages.filter((m) => m.role === "toolResult");
+	assert.equal(toolResults.length, 1);
+	assert.equal(toolResults[0].isError, false);
+	const payload = JSON.parse(messageText(toolResults[0]));
+	assert.equal(payload.allNames.includes("mcp__analytics__query_metrics"), true);
+	assert.equal(payload.allNames.includes("mcp__analytics__silent"), true);
+	assert.equal(payload.foundNames.includes("mcp__analytics__query_metrics"), true);
+	assert.equal(payload.ns.instructions, "Prefer filtering by field_01 before raising limit.");
+	assert.equal(payload.ns.tools.includes("mcp__analytics__query_metrics"), true);
+	// Full schema preserved with property descriptions & constraint tags (not collapsed to args: unknown)
+	assert.doesNotMatch(payload.desc, /\(args: unknown\)/);
+	assert.match(payload.desc, /\/\/ Max rows to return/);
+	assert.match(payload.desc, /@integer @minimum 1 @maximum 500 @default 50/);
+	assert.match(payload.desc, /field_25\?: string;/);
+	assert.match(payload.desc, /\/\/ Matched row count/);
+	assert.match(payload.silentDesc, /### `mcp__analytics__silent`/);
+	assert.deepEqual(payload.queried, { rows: 12, first: "signup" });
+	assert.equal(payload.silentRes, "silent-ok");
+});

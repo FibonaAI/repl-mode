@@ -1,0 +1,77 @@
+# pi-repl-mode
+
+A Pi extension that replaces built-in stateless `codemode` with a **persistent, process-isolated Node.js REPL**.
+
+## Features
+
+- **Persistent Node.js REPL**: Isolated child process with standard Node.js APIs, top-level `await`, and state preserved across turns.
+- **Three modes** (`on` → `only` → `pure`):
+  - `on` — Like Pi's `codemode: on` (`+codemode`); keep direct tools and add `codemode`.
+  - `only` — Like Pi's `codemode: only`; hide direct tools and call them via `tools.*` inside `codemode`.
+  - `pure` *(default)* — Like `only`, without Pi's built-in tools in the REPL; use Node.js APIs directly.
+- **Images, MCP & extension tools**: `image()`, MCP, and extension tools are always available inside `codemode` (directly callable only in `on`).
+- **Optional `$REPL_ENV`**: Disabled by default; lets the REPL install npm packages without modifying project dependencies.
+
+## Install
+
+Requires Pi `1.6.0+`.
+
+```bash
+pi install npm:pi-repl-mode
+```
+
+Active by default once loaded (pass `--exclude-tools codemode` to disable for a session). To silence the startup notice about replacing `builtin:codemode`, disable `codemode` under **Built-in extensions** in `pi config`.
+
+## Configuration
+
+Works out of the box (`mode: "pure"`). Optional settings live under `replMode` in `~/.pi/agent/settings.json` or `.pi/settings.json` (independent of Pi's `codemode.*` settings):
+
+```json
+{
+  "replMode": {
+    "mode": "only"
+  }
+}
+```
+
+### Modes
+
+| Tool / capability | Pi exposure | `on` | `only` | `pure` *(default)* |
+|---|---|---|---|---|
+| Pi built-in tools (`read`, `bash`, …) | `direct` | Direct + `codemode` | `codemode` only | Removed *(use Node.js)* |
+| MCP tools | `direct` | Direct + `codemode` | `codemode` only | `codemode` only |
+| MCP tools | `codemode` *(default)* / `deferred` | `codemode` only¹ | `codemode` only | `codemode` only |
+| Extension tools | `direct` *(default)* | Direct + `codemode` | `codemode` only | `codemode` only |
+| Extension tools | `codemode` / `deferred` | `codemode` only¹ | `codemode` only | `codemode` only |
+| Extension tools | `model-only` | Direct only | Direct only | Direct only |
+| `image(input)` *(REPL global)* | — | `codemode` only | `codemode` only | `codemode` only |
+
+Inside `codemode`, Pi built-in, MCP, and extension tools are called via `tools.<name>(args)`, while `image(input)` is a REPL global.  
+¹ `deferred` tools are discovered via `searchTools()` / `describeTool()` inside `codemode` (and can also be loaded for direct calls in `on` if Pi's `tool_search` is active).
+
+### Settings (`replMode`)
+
+| Setting | Default | Description |
+|---|---|---|
+| `mode` | `"pure"` | Tool exposure: `on`, `only`, or `pure`. |
+| `toolProtocol` | `"json"` | `json` or `freeform` for `codemode` calls. |
+| `inlineBudget` | `3000` | Tokens for inline tool descriptions. |
+| `defaultTimeout` | `300` | Seconds per cell. |
+| `maxMemoryMiB` | `512` | REPL memory limit in MiB. Exceeding it resets the REPL. |
+| `allowPackageInstall` | `false` | Allow package installs in `$REPL_ENV`. |
+| `envDir` | `<agentDir>/pi-repl-mode/env` | Directory for REPL packages. |
+| `outputDir` | `<agentDir>/pi-repl-mode/outputs/<sessionId>` | Directory for saved output and images. |
+
+### CLI flags
+
+```bash
+pi --repl-mode only          # override mode ("on", "only", or "pure")
+pi --repl-tool-protocol freeform  # raw JavaScript on a grammar-capable provider
+pi --repl-package-install    # enable $REPL_ENV for this session
+```
+
+## Development
+
+```bash
+npm test   # uses local Pi install, or set PI_NODE_MODULES
+```

@@ -1,0 +1,52 @@
+// Mirrors pi/src/prompt.ts; only the runtime name, package-install command, and notice prefix differ.
+export const CODEMODE_TOOL_NAME = "codemode";
+
+export const REPL_TOOL_INTRO_BASE = [
+  "Execute standard JavaScript in a persistent Bun REPL (isolated child process).",
+  "- Runtime: standard Bun and Node.js APIs, top-level `await`, `await import(...)`, and `require(...)` work; top-level `return` does not; the REPL's own Bun runtime (`process.execPath`) is isolated from the workspace, while subprocesses use the workspace environment.",
+  "- State: top-level bindings and imports persist across calls (you are notified on reset; a cell timeout interrupts only the current cell and keeps state when possible); use `var` or `function` for bindings you may redefine (top-level `const`/`let` throw `SyntaxError` on redeclaration).",
+  "- Output: only explicit output (`console.log`, stdout/stderr, `image(input)`) enters context.",
+  '- Images: `image(input)` attaches an image (file path, `Buffer`/`Uint8Array`, `data:` URL, or `{ type: "image", data, mimeType }`) to the output.',
+];
+
+const TOOL_BRIDGE_LINES = [
+  "- Tools: `await tools.<name>({ ...args })` resolves to the tool's output and rejects on failure; calls still running when the cell ends are cancelled.",
+  "- Discovery: `ALL_TOOLS`, `await searchTools(query, { limit?, namespace? })`, `await describeTool(name)`, and `await describeNamespace(name)` inspect unlisted tools (such as MCP tools).",
+];
+
+export const REPL_GUIDELINES_BASE = [
+  "In `codemode`, work directly in code to solve tasks, build utilities, or compose available tools.",
+  "Work efficiently: handle computation, data processing, multi-step orchestration, and independent async work (`Promise.all` / `Promise.allSettled`) in one cell to avoid unnecessary round trips.",
+  "Use persistent storage effectively: reuse data and functions across turns (in the REPL or in files as appropriate), offload large results to variables or files, and bring only the information you need into context.",
+  "The REPL has a memory limit and is killed and reset if exceeded; manage variables and memory carefully to avoid unbounded growth.",
+  "Subprocesses have no default timeout: set `timeout` or manage termination yourself (a blocking subprocess resets the REPL on cell timeout; async ones keep running).",
+  "Context compaction only summarizes conversation history; the persistent Bun REPL stays alive. Store key working state, notes, or parsed data in top-level variables so you can inspect them after compaction to restore context and continue.",
+];
+
+const PACKAGE_INSTALL_GUIDELINE =
+  'You can install packages for the REPL with `"$REPL_ENV/bin/bun" add --cwd "$REPL_ENV" ...` without modifying workspace dependencies; bare imports resolve from `"$REPL_ENV"` first.';
+
+export function buildReplPromptGuidelines({ allowPackageInstall = false } = {}) {
+  return allowPackageInstall ? [...REPL_GUIDELINES_BASE, PACKAGE_INSTALL_GUIDELINE] : [...REPL_GUIDELINES_BASE];
+}
+
+export function buildReplSystemPrompt(options = {}) {
+  return ["# Persistent Bun REPL (`codemode`)", ...buildReplPromptGuidelines(options).map((line) => `- ${line}`)].join("\n");
+}
+
+export function buildCodemodeDescription(nestedCatalogSection = "", { hasCallableTools = true } = {}) {
+  const intro = (hasCallableTools ? [...REPL_TOOL_INTRO_BASE, ...TOOL_BRIDGE_LINES] : REPL_TOOL_INTRO_BASE).join("\n");
+  return nestedCatalogSection ? `${intro}\n\n${nestedCatalogSection}` : intro;
+}
+
+export function buildReplResetNote(reason) {
+  return `[REPL state reset: ${reason}. Previous in-memory variables, functions, and imports were cleared; a fresh Bun REPL process will start on the next call.]`;
+}
+
+/** One-shot notice placed before the next user turn when history used the REPL but the live process is fresh. */
+export function buildReplResetNotice(reason) {
+  return `[opencode-repl-mode] The persistent Bun REPL is fresh (${reason}).`;
+}
+
+export const REPL_COMPACTION_NOTICE =
+  "[opencode-repl-mode] The persistent Bun REPL stayed alive across compaction; existing in-memory variables, functions, and imports remain available.";

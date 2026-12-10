@@ -1,0 +1,79 @@
+# pi-repl-mode
+
+[English](README.md) · **简体中文**
+
+一个 Pi 扩展，把内置的无状态 `codemode` 换成**持久、进程隔离的 Node.js REPL**。
+
+## 功能
+
+- **持久 Node.js REPL**：运行在隔离的子进程里，支持标准 Node.js API 和顶层 `await`，状态在多轮之间保留。
+- **三种模式**（`on` → `only` → `pure`）：
+  - `on`：类似 Pi 的 `codemode: on`（`+codemode`），保留直接工具并加上 `codemode`。
+  - `only`：类似 Pi 的 `codemode: only`，隐藏直接工具，在 `codemode` 里通过 `tools.*` 调用。
+  - `pure`（默认）：类似 `only`，但 REPL 里没有 Pi 的内置工具，直接用 Node.js API。
+- **图片、MCP 和扩展工具**：`image()`、MCP 和扩展工具在 `codemode` 里始终可用（只有 `on` 模式下才能直接调用）。
+- **可选的 `$REPL_ENV`**：默认关闭；开启后 REPL 可以安装 npm 包，而不改动项目依赖。
+
+## 安装
+
+需要 Pi `1.6.0+`。
+
+```bash
+pi install npm:pi-repl-mode
+```
+
+加载后默认启用（如需在某次会话里停用，传 `--exclude-tools codemode`）。如果不想看到启动时“替换了 `builtin:codemode`”的提示，在 `pi config` 的 **Built-in extensions** 里关闭 `codemode`。
+
+## 配置
+
+开箱即用（`mode: "pure"`）。可选设置写在 `~/.pi/agent/settings.json` 或 `.pi/settings.json` 的 `replMode` 下（与 Pi 的 `codemode.*` 设置相互独立）：
+
+```json
+{
+  "replMode": {
+    "mode": "only"
+  }
+}
+```
+
+### 模式
+
+| 工具 / 能力 | Pi 暴露方式 | `on` | `only` | `pure`（默认） |
+|---|---|---|---|---|
+| Pi 内置工具（`read`、`bash` 等） | `direct` | 直接调用 + `codemode` | 仅 `codemode` | 移除（改用 Node.js） |
+| MCP 工具 | `direct` | 直接调用 + `codemode` | 仅 `codemode` | 仅 `codemode` |
+| MCP 工具 | `codemode`（默认）/ `deferred` | 仅 `codemode`¹ | 仅 `codemode` | 仅 `codemode` |
+| 扩展工具 | `direct`（默认） | 直接调用 + `codemode` | 仅 `codemode` | 仅 `codemode` |
+| 扩展工具 | `codemode` / `deferred` | 仅 `codemode`¹ | 仅 `codemode` | 仅 `codemode` |
+| 扩展工具 | `model-only` | 仅直接调用 | 仅直接调用 | 仅直接调用 |
+| `image(input)`（REPL 全局函数） | 无 | 仅 `codemode` | 仅 `codemode` | 仅 `codemode` |
+
+在 `codemode` 里，Pi 内置工具、MCP 工具和扩展工具通过 `tools.<name>(args)` 调用，`image(input)` 是 REPL 的全局函数。  
+¹ `deferred` 工具在 `codemode` 里通过 `searchTools()` / `describeTool()` 查找（如果 Pi 的 `tool_search` 已启用，在 `on` 模式下也可以加载后直接调用）。
+
+### 设置（`replMode`）
+
+| 设置 | 默认值 | 说明 |
+|---|---|---|
+| `mode` | `"pure"` | 工具暴露方式：`on`、`only` 或 `pure`。 |
+| `toolProtocol` | `"json"` | `codemode` 调用格式：`json` 或 `freeform`。 |
+| `inlineBudget` | `3000` | 内联工具说明的 token 预算。 |
+| `defaultTimeout` | `300` | 每个 cell 的超时秒数。 |
+| `maxMemoryMiB` | `512` | REPL 内存上限（MiB），超过后重置 REPL。 |
+| `allowPackageInstall` | `false` | 是否允许在 `$REPL_ENV` 里安装包。 |
+| `envDir` | `<agentDir>/pi-repl-mode/env` | REPL 包的安装目录。 |
+| `outputDir` | `<agentDir>/pi-repl-mode/outputs/<sessionId>` | 保存长输出和图片的目录。 |
+
+### 命令行参数
+
+```bash
+pi --repl-mode only          # 覆盖模式（"on"、"only" 或 "pure"）
+pi --repl-tool-protocol freeform  # 在支持语法约束的模型服务上直接发送原始 JavaScript
+pi --repl-package-install    # 本次会话启用 $REPL_ENV
+```
+
+## 开发
+
+```bash
+npm test   # 使用本机安装的 Pi，或设置 PI_NODE_MODULES
+```

@@ -1,0 +1,71 @@
+export const CODEMODE_TOOL_NAME = "codemode";
+export const REPL_RESET_MESSAGE_TYPE = "pi-repl-mode-reset";
+
+export type ReplMode = "on" | "only" | "pure";
+
+export interface ReplPromptGuidelinesOptions {
+	/** Include `$REPL_ENV` package-install guidance when enabled. */
+	allowPackageInstall?: boolean;
+}
+
+export interface CodemodeDescriptionOptions {
+	/** Whether any callable tools (built-in, MCP, or extension) are exposed via `tools.*`. */
+	hasCallableTools?: boolean;
+}
+
+export const REPL_TOOL_INTRO_BASE: readonly string[] = [
+	"Execute standard JavaScript in a persistent Node.js REPL (isolated child process).",
+	"- Runtime: standard Node.js APIs, top-level `await`, `await import(...)`, and `require(...)` work; top-level `return` does not; the REPL's own Node.js runtime (`process.execPath`) is isolated from the workspace, while subprocesses use the workspace environment.",
+	"- State: top-level bindings and imports persist across calls (you are notified on reset; a cell timeout interrupts only the current cell and keeps state when possible); use `var` or `function` for bindings you may redefine (top-level `const`/`let` throw `SyntaxError` on redeclaration).",
+	"- Output: only explicit output (`console.log`, stdout/stderr, `image(input)`) enters context.",
+	'- Images: `image(input)` attaches an image (file path, `Buffer`/`Uint8Array`, `data:` URL, or `{ type: "image", data, mimeType }`) to the output.',
+];
+
+const TOOL_BRIDGE_LINES: readonly string[] = [
+	"- Tools: `await tools.<name>({ ...args })` resolves to a string (or an object when declared with `outputSchema`, including error objects—check its fields) and rejects on failure; calls still running when the cell ends are cancelled.",
+	"- Discovery: `ALL_TOOLS`, `await searchTools(query, { limit?, namespace? })`, `await describeTool(name)`, and `await describeNamespace(name)` inspect unlisted tools (such as MCP tools).",
+];
+
+export const REPL_PROMPT_SNIPPET =
+	"Execute JavaScript in a persistent Node.js REPL with persistent state, reusable helpers, and direct Node.js APIs";
+
+export const REPL_GUIDELINES_BASE: readonly string[] = [
+	"In `codemode`, work directly in code to solve tasks, build utilities, or compose available tools.",
+	"Work efficiently: handle computation, data processing, multi-step orchestration, and independent async work (`Promise.all` / `Promise.allSettled`) in one cell to avoid unnecessary round trips.",
+	"Use persistent storage effectively: reuse data and functions across turns (in the REPL or in files as appropriate), offload large results to variables or files, and bring only the information you need into context.",
+	"The REPL has a memory limit and is killed and reset if exceeded; manage variables and memory carefully to avoid unbounded growth.",
+	"Subprocesses have no default timeout: set `timeout` or manage termination yourself (a blocking subprocess resets the REPL on cell timeout; async ones keep running).",
+	"Context compaction only summarizes conversation history; the persistent Node.js REPL stays alive. Store key working state, notes, or parsed data in top-level variables so you can inspect them after compaction to restore context and continue.",
+];
+
+const PACKAGE_INSTALL_GUIDELINE =
+	'You can install packages for the REPL with `npm --prefix "$REPL_ENV" install ...` without modifying workspace dependencies; bare imports resolve from `"$REPL_ENV"` first.';
+
+export function buildReplPromptGuidelines(options: ReplPromptGuidelinesOptions = {}): string[] {
+	return options.allowPackageInstall
+		? [...REPL_GUIDELINES_BASE, PACKAGE_INSTALL_GUIDELINE]
+		: [...REPL_GUIDELINES_BASE];
+}
+
+export function buildCodemodeDescription(
+	nestedCatalogSection = "",
+	options: CodemodeDescriptionOptions = {},
+): string {
+	const includeToolBridge = options.hasCallableTools ?? true;
+	const intro = includeToolBridge
+		? [...REPL_TOOL_INTRO_BASE, ...TOOL_BRIDGE_LINES].join("\n")
+		: REPL_TOOL_INTRO_BASE.join("\n");
+	return nestedCatalogSection ? `${intro}\n\n${nestedCatalogSection}` : intro;
+}
+
+/**
+ * One-shot notice injected ahead of the next user turn whenever conversation history
+ * contains earlier REPL activity (or compaction/branch summary) but the live REPL
+ * process is fresh/empty.
+ */
+export function buildReplResetNotice(reason: string): string {
+	return `[pi-repl-mode] The persistent Node.js REPL is fresh (${reason}).`;
+}
+
+export const REPL_COMPACTION_NOTICE =
+	"[pi-repl-mode] The persistent Node.js REPL stayed alive across compaction; existing in-memory variables, functions, and imports remain available.";

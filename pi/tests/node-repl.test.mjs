@@ -1,0 +1,497 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import test from "node:test";
+import { NodeReplRuntime } from "../src/node-repl.ts";
+
+const TINY_PNG_BASE64 =
+	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aRX0AAAAASUVORK5CYII=";
+const TINY_PNG_BYTES = Buffer.from(TINY_PNG_BASE64, "base64");
+
+function createRuntime(t, options = {}) {
+	const root = mkdtempSync(join(tmpdir(), "pi-repl-mode-test-"));
+	const cwd = join(root, "workspace");
+	const outputDir = join(root, "output");
+	mkdirSync(cwd, { recursive: true });
+	const runtime = new NodeReplRuntime({ cwd, outputDir, ...options });
+	t.after(() => {
+		runtime.close();
+		rmSync(root, { force: true, recursive: true });
+	});
+	return { root, cwd, outputDir, runtime };
+}
+
+async function within(promise, ms, message) {
+	let timer;
+	try {
+		return await Promise.race([
+			promise,
+			new Promise((_, reject) => {
+				timer = setTimeout(() => reject(new Error(message)), ms);
+			}),
+		]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+function resultText(result) {
+	return result.content
+		.filter((block) => block.type === "text")
+		.map((block) => block.text)
+		.join("\n");
+}
+
+function isPidAlive(pid) {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return error?.code !== "ESRCH";
+	}
+}
+
+test("RSS limit resets a blocked REPL even if output was truncated", async t => {
+	const { runtime } = createRuntime(t, { maxMemoryMiB: 128, maxViewChars: 64 });
+	await runtime.execute("var beforeReset = 1");
+	const pid = runtime.childPid;
+	const result = await runtime.execute('console.log("x".repeat(512)); var bytes = Buffer.alloc(160 * 1024 ** 2, 7); for (;;) {}', { timeoutMs: 12000 });
+	assert.match(result.details.replResetReason, /memory limit exceeded.*limit 128 MiB/);
+	assert.match(resultText(result), /fresh Node.js REPL/);
+	assert.equal(result.details.timedOut, false);
+	assert.equal(resultText(await runtime.execute("console.log(typeof beforeReset)")), "undefined");
+	assert.notEqual(runtime.childPid, pid);
+});
+
+test("idle memory allocation triggers a reset without a running cell", async t => {
+	const exited = Promise.withResolvers();
+	const { runtime } = createRuntime(t, { maxMemoryMiB: 128, onUnexpectedExit: exited.resolve });
+	await runtime.execute('var retained; setTimeout(() => retained = Buffer.alloc(160 * 1024 ** 2, 9), 120)');
+	const reason = await within(exited.promise, 12000, "idle memory monitor did not fire");
+	assert.match(reason, /memory limit exceeded/);
+	assert.equal(resultText(await runtime.execute("console.log(typeof retained)")), "undefined");
+});
+
+test("Persistent Node REPL uses standard Node.js semantics, explicit output only, and no QuickJS DSL globals", async (t) => {
+	const { runtime } = createRuntime(t);
+
+	const init = await runtime.execute(
+		"const base = 40; let count = 1; function answer(n) { return base + n; }",
+	);
+	assert.equal(init.isError, undefined);
+	assert.equal(resultText(init), "(no output)");
+
+	// Bare expressions and assignments do NOT implicitly emit output
+	const silentExpr = await runtime.execute('count++; var big = "x".repeat(5000); big = "y".repeat(5000); answer(count)');
+	assert.equal(silentExpr.isError, undefined);
+	assert.equal(resultText(silentExpr), "(no output)");
+	assert.equal("value" in silentExpr.details, false);
+
+	const reuse = await runtime.execute("console.log(answer(count))");
+	assert.equal(reuse.isError, undefined);
+	assert.equal(resultText(reuse), "42");
+
+	const imp = await runtime.execute("const pathMod = await import('node:path'); console.log(pathMod.basename('/tmp/demo'))");
+	assert.equal(resultText(imp), "demo");
+
+	const logged = await runtime.execute('console.log("first"); console.warn("dbg", 99); ({ ok: true })');
+	assert.equal(logged.isError, undefined);
+	const out = resultText(logged);
+	assert.equal(out, "first\ndbg 99");
+	assert.doesNotMatch(out, /<console_output>|==> text|\{ ok: true \}/);
+
+	// QuickJS codemode-only DSL globals must not be injected
+	const globalsCheck = await runtime.execute(
+		"console.log(JSON.stringify({ text: typeof text, exit: typeof exit, store: typeof store, load: typeof load, models: typeof models }))",
+	);
+	assert.equal(
+		resultText(globalsCheck),
+		'{"text":"undefined","exit":"undefined","store":"undefined","load":"undefined","models":"undefined"}',
+	);
+});
+
+test("Node REPL runs in isolated child processes with separate PIDs, chdir, stdout capture, and writable crypto", async (t) => {
+	const first = createRuntime(t);
+	const second = createRuntime(t);
+	const hostCwdBefore = process.cwd();
+
+	assert.equal(resultText(await first.runtime.execute("const sharedName = 'first'; console.log(sharedName)")), "first");
+	assert.equal(resultText(await second.runtime.execute("console.log(typeof sharedName)")), "undefined");
+	assert.notEqual(first.runtime.childPid, process.pid);
+	assert.notEqual(second.runtime.childPid, process.pid);
+	assert.notEqual(first.runtime.childPid, second.runtime.childPid);
+
+	const cryptoRebind = await first.runtime.execute(
+		"var crypto = require('node:crypto'); console.log(crypto.createHash('sha256').update('abc').digest('hex').slice(0, 8))",
+	);
+	assert.equal(cryptoRebind.isError, undefined);
+	assert.equal(resultText(cryptoRebind), "ba7816bf");
+
+	// process.stdout.write & external module console.log are captured inside the cell without leaking to host stdout
+	writeFileSync(join(first.cwd, "noisy.mjs"), 'export function speak() { console.log("from-module"); }\n');
+	const captured = await first.runtime.execute(
+		'process.stdout.write("hello "); process.stdout.write("world\\n"); const mod = await import("./noisy.mjs"); mod.speak();',
+	);
+	assert.equal(captured.isError, undefined);
+	assert.equal(resultText(captured), "hello world\nfrom-module");
+
+	// process.chdir() works inside the isolated child and rebases relative imports & image(), without touching host cwd
+	const subDir = join(first.cwd, "sub");
+	mkdirSync(subDir, { recursive: true });
+	writeFileSync(join(subDir, "local.mjs"), 'export const tag = "in-sub";\n');
+	writeFileSync(join(subDir, "dot.png"), TINY_PNG_BYTES);
+	const chdirRes = await first.runtime.execute(
+		'process.chdir("./sub"); const m = await import("./local.mjs"); image("./dot.png"); console.log(JSON.stringify({ cwd: process.cwd(), tag: m.tag }))',
+		{ imageOptions: { autoResizeImages: false } },
+	);
+	assert.equal(chdirRes.isError, undefined);
+	assert.equal(chdirRes.details.imageCount, 1);
+	const parsed = JSON.parse(resultText(chdirRes).split("\n").find((line) => line.startsWith("{")));
+	assert.equal(realpathSync(parsed.cwd), realpathSync(subDir));
+	assert.equal(parsed.tag, "in-sub");
+	assert.equal(process.cwd(), hostCwdBefore);
+});
+
+test("Node REPL unwraps Recoverable syntax errors with diagnostics and stays usable", async (t) => {
+	const { runtime } = createRuntime(t);
+
+	const bad = await runtime.execute("await 1; console.log((1 + 2)");
+	assert.equal(bad.isError, true);
+	assert.match(bad.details.error, /SyntaxError: missing \) after argument list/);
+
+	const ok = await runtime.execute("console.log(1 + 2)");
+	assert.equal(ok.isError, undefined);
+	assert.equal(resultText(ok), "3");
+});
+
+test("Node REPL disables $REPL_ENV by default and resolves envDir packages before cwd when envDir is provided", async (t) => {
+	const { root, cwd, outputDir } = createRuntime(t);
+	const envDir = join(root, "repl-env");
+	mkdirSync(join(envDir, "node_modules", "shadow-cjs"), { recursive: true });
+	mkdirSync(join(envDir, "node_modules", "shadow-esm"), { recursive: true });
+	mkdirSync(join(cwd, "node_modules", "shadow-cjs"), { recursive: true });
+	mkdirSync(join(cwd, "node_modules", "shadow-esm"), { recursive: true });
+	mkdirSync(join(cwd, "node_modules", "task-only-esm"), { recursive: true });
+
+	writeFileSync(join(envDir, "node_modules", "shadow-cjs", "index.js"), 'module.exports = "repl-cjs";\n');
+	writeFileSync(join(cwd, "node_modules", "shadow-cjs", "index.js"), 'module.exports = "task-cjs";\n');
+	writeFileSync(
+		join(envDir, "node_modules", "shadow-esm", "package.json"),
+		'{"name":"shadow-esm","type":"module","exports":"./index.js"}\n',
+	);
+	writeFileSync(join(envDir, "node_modules", "shadow-esm", "index.js"), 'export const source = "repl-esm";\n');
+	writeFileSync(
+		join(cwd, "node_modules", "shadow-esm", "package.json"),
+		'{"name":"shadow-esm","type":"module","exports":"./index.js"}\n',
+	);
+	writeFileSync(join(cwd, "node_modules", "shadow-esm", "index.js"), 'export const source = "task-esm";\n');
+	writeFileSync(
+		join(cwd, "node_modules", "task-only-esm", "package.json"),
+		'{"name":"task-only-esm","type":"module","exports":"./index.js"}\n',
+	);
+	writeFileSync(join(cwd, "node_modules", "task-only-esm", "index.js"), 'export const source = "task-only";\n');
+	writeFileSync(join(cwd, "local.mjs"), 'export const value = "local-cwd";\n');
+
+	// Default runtime (no envDir): REPL_ENV is disabled and imports resolve strictly from cwd
+	const defaultRuntime = new NodeReplRuntime({ cwd, outputDir });
+	t.after(() => defaultRuntime.close());
+	assert.equal(defaultRuntime.envDir, undefined);
+	assert.equal(
+		resultText(
+			await defaultRuntime.execute(
+				'console.log(JSON.stringify({ replEnv: process.env.REPL_ENV ?? null, cjs: require("shadow-cjs"), esm: (await import("shadow-esm")).source, local: (await import("./local.mjs")).value }))',
+			),
+		),
+		'{"replEnv":null,"cjs":"task-cjs","esm":"task-esm","local":"local-cwd"}',
+	);
+
+	// Opt-in runtime with explicit envDir: resolves envDir before cwd while keeping relative imports in cwd
+	const runtime = new NodeReplRuntime({ cwd, outputDir, envDir });
+	t.after(() => runtime.close());
+
+	assert.equal(resultText(await runtime.execute('console.log(require("shadow-cjs"))')), "repl-cjs");
+	assert.equal(resultText(await runtime.execute('console.log((await import("shadow-esm")).source)')), "repl-esm");
+	assert.equal(resultText(await runtime.execute('console.log((await import("task-only-esm")).source)')), "task-only");
+	assert.equal(resultText(await runtime.execute('console.log((await import("./local.mjs")).value)')), "local-cwd");
+	assert.equal(resultText(await runtime.execute('console.log(process.env.REPL_ENV)')), envDir);
+
+	runtime.close();
+	assert.equal(existsSync(envDir), true);
+});
+
+test("Node REPL truncates output past maxViewChars and spills full output to outputDir", async (t) => {
+	const { runtime, outputDir } = createRuntime(t);
+	const small = await runtime.execute('console.log("small")');
+	assert.equal(resultText(small), "small");
+	assert.equal(small.details.fullOutputPath, undefined);
+	assert.equal(existsSync(outputDir), false);
+
+	const big = await runtime.execute('console.log("HEAD" + "x".repeat(5000) + "TAIL")', { maxViewChars: 500 });
+	assert.equal(big.details.truncated, true);
+	const savedPath = big.details.fullOutputPath;
+	assert.equal(typeof savedPath, "string");
+	assert.equal(dirname(savedPath), outputDir);
+	assert.equal(readFileSync(savedPath, "utf8"), "HEAD" + "x".repeat(5000) + "TAIL");
+	assert.match(resultText(big), /HEAD/);
+	assert.match(resultText(big), /Output truncated\. Full output saved to:/);
+});
+
+test("Node REPL rejects concurrent cell execution while busy instead of queuing", async (t) => {
+	const { runtime } = createRuntime(t);
+
+	const firstPromise = runtime.execute('await new Promise((r) => setTimeout(r, 150)); console.log("first-done")');
+	// Wait briefly until first cell is in flight
+	assert.equal(runtime.isRunning, true);
+
+	const secondResult = await runtime.execute('console.log("should-be-rejected")');
+	assert.equal(secondResult.isError, true);
+	assert.equal(secondResult.details.busy, true);
+	assert.match(resultText(secondResult), /already executing/i);
+
+	const firstResult = await firstPromise;
+	assert.equal(firstResult.isError, undefined);
+	assert.equal(resultText(firstResult), "first-done");
+	assert.equal(runtime.isRunning, false);
+
+	// Subsequent call succeeds after first finishes
+	const thirdResult = await runtime.execute('console.log("third-ok")');
+	assert.equal(thirdResult.isError, undefined);
+	assert.equal(resultText(thirdResult), "third-ok");
+});
+
+test("Node REPL supports non-destructive abort/timeout, uninterruptible fallback reset, crash recovery, and close cleanup", async (t) => {
+	const { runtime } = createRuntime(t);
+
+	// Warm up state
+	await runtime.execute("var keepMe = 123;");
+	const pidBefore = runtime.childPid;
+	assert.ok(pidBefore);
+
+	// 1. Abort an async hang -> interrupts ONLY the cell; REPL process & state survive
+	const ac = new AbortController();
+	const abortedPromise = runtime.execute('console.log("before"); await new Promise(() => {})', { signal: ac.signal });
+	await new Promise((r) => setTimeout(r, 40));
+	ac.abort();
+	const aborted = await within(abortedPromise, 2000, "Abort did not settle");
+	assert.equal(aborted.isError, true);
+	assert.equal(aborted.details.aborted, true);
+	assert.equal(aborted.details.replReset, undefined);
+	assert.match(resultText(aborted), /before/);
+	assert.match(resultText(aborted), /state was preserved/i);
+
+	const afterAbort = await runtime.execute("console.log(keepMe)");
+	assert.equal(afterAbort.isError, undefined);
+	assert.equal(resultText(afterAbort), "123");
+	assert.equal(runtime.childPid, pidBefore);
+
+	// 2. Synchronous infinite loop is interrupted via SIGINT without killing the child process (Unix)
+	const spinTimedOut = await within(
+		runtime.execute("var beforeSpin = 456; while (true) {}", { timeoutMs: 120 }),
+		3000,
+		"Sync infinite loop was not preempted",
+	);
+	assert.equal(spinTimedOut.isError, true);
+	assert.equal(spinTimedOut.details.timedOut, true);
+	assert.match(spinTimedOut.details.error, /timed out/);
+	if (process.platform !== "win32") {
+		assert.equal(spinTimedOut.details.replReset, undefined);
+		assert.equal(runtime.childPid, pidBefore);
+		const afterSpin = await runtime.execute("console.log(keepMe + ',' + beforeSpin)");
+		assert.equal(afterSpin.isError, undefined);
+		assert.equal(resultText(afterSpin), "123,456");
+	}
+
+	// 3. Uninterruptible native blocking (spawnSync without timeout) falls back to killing child and reports reset
+	if (process.platform !== "win32") {
+		const blockedRes = await within(
+			runtime.execute(
+				`const { spawnSync } = await import("node:child_process");
+spawnSync(process.execPath, ["-e", "setTimeout(() => {}, 10000)"]);`,
+				{ timeoutMs: 120 },
+			),
+			4000,
+			"Uninterruptible native block was not killed",
+		);
+		assert.equal(blockedRes.isError, true);
+		assert.equal(blockedRes.details.timedOut, true);
+		assert.equal(blockedRes.details.replReset, true);
+		assert.match(resultText(blockedRes), /REPL state reset/);
+
+		const afterKill = await runtime.execute("console.log(typeof keepMe)");
+		assert.equal(afterKill.isError, undefined);
+		assert.equal(resultText(afterKill), "undefined");
+		assert.notEqual(runtime.childPid, pidBefore);
+	}
+
+	// 4. process.exit(7) crashes only the REPL child, never the host process, and reports reset
+	await runtime.execute("const beforeCrash = 'alive';");
+	const crashed = await within(runtime.execute("process.exit(7)"), 2000, "process.exit did not settle");
+	assert.equal(crashed.isError, true);
+	assert.equal(crashed.details.replReset, true);
+	assert.match(resultText(crashed), /exited with code 7/);
+	assert.match(resultText(crashed), /REPL state reset/);
+
+	const afterCrash = await runtime.execute("console.log(typeof beforeCrash)");
+	assert.equal(afterCrash.isError, undefined);
+	assert.equal(resultText(afterCrash), "undefined");
+
+	// 5. Survives unrenderable values in console.log and custom error stack getters
+	for (const code of [
+		'(() => { const o = { [Symbol.for("nodejs.util.inspect.custom")]() { throw Error("inspect boom"); } }; o.self = o; console.log(o); })()',
+		'throw {get stack() { throw Error("stack boom"); }}',
+	]) {
+		const res = await within(runtime.execute(code), 2000, "Settlement stranded");
+		assert.equal(res.isError, true);
+		assert.equal(runtime.isRunning, false);
+	}
+
+	assert.equal(resultText(await runtime.execute("console.log(40 + 2)")), "42");
+
+	// 6. Grandchild process spawned inside the REPL is terminated with the process group on runtime.close() (Unix)
+	if (process.platform !== "win32") {
+		const spawnedRes = await runtime.execute(
+			`const { spawn } = await import("node:child_process");
+const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+console.log("GRANDCHILD_PID=" + child.pid);`,
+		);
+		const match = resultText(spawnedRes).match(/GRANDCHILD_PID=(\d+)/);
+		assert.ok(match, `Expected grandchild pid in output: ${resultText(spawnedRes)}`);
+		const grandchildPid = Number(match[1]);
+		runtime.close();
+		await new Promise((r) => setTimeout(r, 250));
+		assert.equal(isPidAlive(grandchildPid), false, `Grandchild PID ${grandchildPid} should be terminated on close()`);
+	}
+});
+
+test("Node REPL image() accepts local file, Buffer, cross-realm Uint8Array, data URI, and image block", async (t) => {
+	const { runtime, cwd, outputDir } = createRuntime(t);
+	const imgPath = join(cwd, "dot.png");
+	writeFileSync(imgPath, TINY_PNG_BYTES);
+
+	const fromFile = await runtime.execute('image("./dot.png")', {
+		imageOptions: { autoResizeImages: false },
+	});
+	assert.equal(fromFile.isError, undefined);
+	assert.equal(fromFile.details.imageCount, 1);
+	assert.equal(fromFile.details.savedImages, undefined);
+	assert.equal(fromFile.content.some((b) => b.type === "image" && b.mimeType === "image/png"), true);
+	assert.equal(fromFile.content.some((b) => b.type === "text" && b.text.includes(imgPath)), true);
+
+	const fromMem = await runtime.execute(
+		`const fs = await import("node:fs");
+const buf = fs.readFileSync(${JSON.stringify(imgPath)});
+image(buf);
+image(new Uint8Array(buf));
+image("data:image/png;base64,${TINY_PNG_BASE64}");
+image({ image_url: "data:image/png;base64,${TINY_PNG_BASE64}" });
+image({ type: "image", data: "${TINY_PNG_BASE64}", mimeType: "image/png" });`,
+		{ imageOptions: { autoResizeImages: false } },
+	);
+	assert.equal(fromMem.isError, undefined);
+	assert.equal(fromMem.details.imageCount, 5);
+	assert.equal(fromMem.details.savedImages?.length, 1);
+	assert.equal(dirname(fromMem.details.savedImages[0]), outputDir);
+	assert.equal(existsSync(fromMem.details.savedImages[0]), true);
+
+	const remoteErr = await runtime.execute('image("https://example.com/a.png")');
+	assert.equal(remoteErr.isError, true);
+	assert.match(remoteErr.details.error, /remote HTTP\(S\) URLs/i);
+
+	const remoteObjErr = await runtime.execute('image({ image_url: "https://example.com/a.png" })');
+	assert.equal(remoteObjErr.isError, true);
+	assert.match(remoteObjErr.details.error, /remote HTTP\(S\) URLs/i);
+});
+
+test("Node REPL coalesced output preserves line/stream ordering, ignores final expressions, and flushes before timeout", async (t) => {
+	const { runtime } = createRuntime(t);
+
+	const mixed = await runtime.execute(
+		'process.stdout.write("a"); console.log("b"); process.stdout.write("c"); console.log("d"); "final"',
+	);
+	assert.equal(mixed.isError, undefined);
+	assert.equal(resultText(mixed), "a\nb\nc\nd");
+
+	const singleFmt = await runtime.execute('console.log("%s %% %d");');
+	assert.equal(singleFmt.isError, undefined);
+	assert.equal(resultText(singleFmt), "%s %% %d");
+
+	const timedOut = await within(
+		runtime.execute('console.log("BEFORE_HANG"); await new Promise(() => {});', { timeoutMs: 120 }),
+		2000,
+		"Pre-timeout flush test hung",
+	);
+	assert.equal(timedOut.isError, true);
+	assert.equal(timedOut.details.timedOut, true);
+	assert.match(resultText(timedOut), /BEFORE_HANG/);
+});
+
+test("Node REPL IPC handles non-cloneable tool args/results via JSON fallback and resyncs catalog after crash or change", async (t) => {
+	const { runtime } = createRuntime(t);
+
+	const makeMockBridge = (catalogId, toolNames) => {
+		const calls = [];
+		return {
+			catalogId,
+			allTools: Object.freeze(toolNames.map((name) => Object.freeze({ name, description: `desc:${name}` }))),
+			toolIdentifiers: Object.freeze([...toolNames]),
+			rawToolNames: Object.freeze([...toolNames]),
+			getToolCaller(property) {
+				if (!toolNames.includes(property)) return undefined;
+				return async (args) => {
+					calls.push({ id: `c-${calls.length + 1}`, name: property, args: JSON.stringify(args), status: "ok" });
+					// Include a function to force JSON fallback on host -> child IPC
+					return { echoed: args, fn: () => "ignored" };
+				};
+			},
+			searchTools: async () => [],
+			describeTool: async () => undefined,
+			describeNamespace: async () => undefined,
+			cancelPending() {},
+			getCalls: () => calls,
+		};
+	};
+
+	const bridge1 = makeMockBridge(1, ["alpha"]);
+	const res1 = await runtime.execute(
+		'const r1 = await tools.alpha({ ok: 1, dropMe: () => {} }); console.log(JSON.stringify({ r: r1, names: ALL_TOOLS.map(t => t.name) }))',
+		{ toolBridge: bridge1 },
+	);
+	assert.equal(res1.isError, undefined);
+	assert.deepEqual(JSON.parse(resultText(res1)), {
+		r: { echoed: { ok: 1 } },
+		names: ["alpha"],
+	});
+
+	// Same catalogId skips resync while staying usable
+	const res2 = await runtime.execute('console.log(JSON.stringify(ALL_TOOLS.map(t => t.name)))', { toolBridge: bridge1 });
+	assert.equal(res2.isError, undefined);
+	assert.deepEqual(JSON.parse(resultText(res2)), ["alpha"]);
+
+	// New catalogId syncs updated tools to the same live child
+	const bridge2 = makeMockBridge(2, ["alpha", "beta"]);
+	const res3 = await runtime.execute(
+		'const r3 = await tools.beta({ n: 2 }); console.log(JSON.stringify({ r: r3, names: ALL_TOOLS.map(t => t.name) }))',
+		{ toolBridge: bridge2 },
+	);
+	assert.equal(res3.isError, undefined);
+	assert.deepEqual(JSON.parse(resultText(res3)), {
+		r: { echoed: { n: 2 } },
+		names: ["alpha", "beta"],
+	});
+
+	// Crash child and reuse the SAME catalogId (2) -> fresh child must still receive catalog sync
+	const crashed = await runtime.execute("process.exit(9)", { toolBridge: bridge2 });
+	assert.equal(crashed.isError, true);
+	assert.equal(crashed.details.replReset, true);
+
+	const res4 = await runtime.execute(
+		'const r4 = await tools.beta({ n: 3 }); console.log(JSON.stringify({ r: r4, names: ALL_TOOLS.map(t => t.name) }))',
+		{ toolBridge: bridge2 },
+	);
+	assert.equal(res4.isError, undefined);
+	assert.deepEqual(JSON.parse(resultText(res4)), {
+		r: { echoed: { n: 3 } },
+		names: ["alpha", "beta"],
+	});
+});

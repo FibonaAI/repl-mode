@@ -1,0 +1,30 @@
+{
+  "name": "repl-mode",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "Persistent, process-isolated JavaScript REPL tools for Pi and OpenCode.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/FibonaAI/repl-mode.git"
+  },
+  "main": "./opencode/index.mjs",
+  "exports": {
+    ".": "./opencode/index.mjs"
+  },
+  "scripts": {
+    "test": "npm --prefix pi test && npm --prefix opencode test && node --test tests/*.test.mjs"
+  },
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "opencode-plugin",
+    "repl",
+    "codemode"
+  ],
+  "pi": {
+    "extensions": [
+      "./pi/src/index.ts"
+    ]
+  }
+}

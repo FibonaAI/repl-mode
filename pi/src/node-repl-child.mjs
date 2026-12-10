@@ -1,0 +1,765 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createRequire, registerHooks } from "node:module";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+import repl from "node:repl";
+import { PassThrough } from "node:stream";
+import { pathToFileURL } from "node:url";
+import { formatWithOptions, inspect, types } from "node:util";
+import { Script } from "node:vm";
+
+const MAX_OUTPUT_CHARS = 16 * 1024 * 1024;
+const MAX_OUTPUT_ITEMS = 100_000;
+const OUTPUT_FLUSH_THRESHOLD_CHARS = 64 * 1024;
+const MAX_IMAGES_PER_CELL = 16;
+const MAX_TOTAL_IMAGE_BYTES = 64 * 1024 * 1024;
+const CELL_REFERRER_RE = /\/pi-repl-cell-\d+\.mjs$/;
+const INSPECT_OPTIONS = { depth: 8, maxArrayLength: null, maxStringLength: null, colors: false };
+const IMAGE_HINT =
+	'image() expects a local file path, Buffer/Uint8Array, base64 data: URL, { image_url }, or { type: "image", data, mimeType }';
+
+const envDirArg = process.argv[2]?.trim() || "";
+const envDir = envDirArg ? resolve(envDirArg) : undefined;
+const envPkg = envDir ? join(envDir, "package.json") : undefined;
+if (envDir && envPkg) {
+	mkdirSync(envDir, { recursive: true });
+	if (!existsSync(envPkg)) writeFileSync(envPkg, '{"private":true}\n');
+	process.env.REPL_ENV = envDir;
+} else {
+	delete process.env.REPL_ENV;
+}
+
+const isBareSpecifier = (specifier) =>
+	Boolean(specifier) &&
+	!specifier.startsWith(".") &&
+	!specifier.startsWith("/") &&
+	!specifier.startsWith("#") &&
+	!/^[a-zA-Z][a-zA-Z\d+.-]*:/.test(specifier);
+
+const comparableName = (name) => name.toLowerCase().replace(/[^a-z0-9]/g, "");
+
+function detectImageMimeType(buf) {
+	if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return "image/jpeg";
+	if (
+		buf.length >= 8 &&
+		buf[0] === 0x89 &&
+		buf[1] === 0x50 &&
+		buf[2] === 0x4e &&
+		buf[3] === 0x47 &&
+		buf[4] === 0x0d &&
+		buf[5] === 0x0a &&
+		buf[6] === 0x1a &&
+		buf[7] === 0x0a
+	) {
+		return "image/png";
+	}
+	if (buf.length >= 6) {
+		const head6 = Buffer.from(buf.buffer, buf.byteOffset, 6).toString("ascii");
+		if (head6 === "GIF87a" || head6 === "GIF89a") return "image/gif";
+	}
+	if (
+		buf.length >= 12 &&
+		Buffer.from(buf.buffer, buf.byteOffset, 4).toString("ascii") === "RIFF" &&
+		Buffer.from(buf.buffer, buf.byteOffset + 8, 4).toString("ascii") === "WEBP"
+	) {
+		return "image/webp";
+	}
+	if (buf.length >= 2 && buf[0] === 0x42 && buf[1] === 0x4d) return "image/bmp";
+	return null;
+}
+
+function decodeBase64(raw) {
+	const cleaned = raw.replace(/\s+/g, "");
+	if (cleaned.length === 0 || cleaned.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(cleaned)) {
+		throw new TypeError("image() received invalid base64 image data");
+	}
+	return Buffer.from(cleaned, "base64");
+}
+
+function parseDataUri(url) {
+	const comma = url.indexOf(",");
+	const header = comma === -1 ? "" : url.slice(5, comma).toLowerCase();
+	if (comma === -1 || !header.split(";").includes("base64")) {
+		throw new TypeError("image() expects a base64 data URI (e.g. data:image/png;base64,...)");
+	}
+	return decodeBase64(url.slice(comma + 1));
+}
+
+function resolveImagePath(inputPath, cwd) {
+	let p = inputPath.trim();
+	if (p.startsWith("@")) p = p.slice(1);
+	if (p === "~") return homedir();
+	if (p.startsWith("~/") || p.startsWith("~\\")) return resolve(homedir(), p.slice(2));
+	return resolve(cwd, p);
+}
+
+function parseImageInput(value, cwd) {
+	if (typeof value === "string") {
+		const trimmed = value.trim();
+		if (!trimmed) throw new TypeError(IMAGE_HINT);
+		const lower = trimmed.toLowerCase();
+		if (lower.startsWith("http://") || lower.startsWith("https://")) {
+			throw new TypeError(
+				"image() does not support remote HTTP(S) URLs directly. Download the image with fetch() first and pass the Buffer or saved file path.",
+			);
+		}
+		if (lower.startsWith("data:")) {
+			const bytes = parseDataUri(trimmed);
+			const mimeType = detectImageMimeType(bytes);
+			if (!mimeType) throw new TypeError("image() data URI is not a supported PNG, JPEG, GIF, WebP, or BMP image");
+			return { bytes, mimeType };
+		}
+		const sourcePath = resolveImagePath(trimmed, cwd);
+		const bytes = readFileSync(sourcePath);
+		const mimeType = detectImageMimeType(bytes);
+		if (!mimeType) {
+			throw new TypeError(`image() could not recognize "${trimmed}" as a supported PNG, JPEG, GIF, WebP, or BMP image`);
+		}
+		return { bytes, mimeType, sourcePath };
+	}
+
+	if (Buffer.isBuffer(value) || value instanceof Uint8Array || types.isUint8Array(value)) {
+		const copy = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+		const bytes = Buffer.from(copy);
+		const mimeType = detectImageMimeType(bytes);
+		if (!mimeType) throw new TypeError("image() buffer is not a supported PNG, JPEG, GIF, WebP, or BMP image");
+		return { bytes, mimeType };
+	}
+
+	if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+		if (value.image_url !== undefined) {
+			if (typeof value.image_url !== "string" || !value.image_url.trim()) {
+				throw new TypeError(IMAGE_HINT);
+			}
+			const trimmedUrl = value.image_url.trim();
+			const lowerUrl = trimmedUrl.toLowerCase();
+			if (lowerUrl.startsWith("http://") || lowerUrl.startsWith("https://")) {
+				throw new TypeError(
+					"image() does not support remote HTTP(S) URLs directly. Download the image with fetch() first and pass the Buffer or saved file path.",
+				);
+			}
+			if (!lowerUrl.startsWith("data:")) {
+				throw new TypeError("image() image_url expects a base64 data URI (e.g. data:image/png;base64,...)");
+			}
+			const bytes = parseDataUri(trimmedUrl);
+			const mimeType = detectImageMimeType(bytes);
+			if (!mimeType) throw new TypeError("image() data URI is not a supported PNG, JPEG, GIF, WebP, or BMP image");
+			return { bytes, mimeType };
+		}
+		if (value.type === "image") {
+			if (typeof value.data !== "string" || !value.data.trim()) {
+				throw new TypeError("image() expected non-empty base64 data in image block");
+			}
+			const raw = value.data.trim();
+			const bytes = raw.toLowerCase().startsWith("data:") ? parseDataUri(raw) : decodeBase64(raw);
+			const mimeType = detectImageMimeType(bytes);
+			if (!mimeType) throw new TypeError("image() block data is not a supported PNG, JPEG, GIF, WebP, or BMP image");
+			return { bytes, mimeType };
+		}
+	}
+
+	throw new TypeError(IMAGE_HINT);
+}
+
+function replError(error, code, filename) {
+	let actual = error;
+	while (actual instanceof repl.Recoverable && actual.err) actual = actual.err;
+	if (
+		actual?.name !== "SyntaxError" ||
+		(actual.message?.trim() && !/Unexpected token ['"]?(?:\n|\))['"]?\s*$/.test(actual.message))
+	) {
+		return actual;
+	}
+	for (const source of [code, `(async () => {${code}\n})`]) {
+		try {
+			new Script(source, { filename });
+		} catch (diagnosed) {
+			if (diagnosed?.name === "SyntaxError" && !/await is only valid/.test(diagnosed.message ?? "")) {
+				return diagnosed;
+			}
+		}
+	}
+	return actual;
+}
+
+function formatReplError(error) {
+	try {
+		if (typeof error?.stack === "string") return error.stack;
+	} catch {
+		/* Error stack getters can be user code. */
+	}
+	try {
+		return String(error);
+	} catch {
+		return "Node REPL error could not be rendered";
+	}
+}
+
+function missingToolError(property, toolIdentifiers) {
+	const wanted = comparableName(property);
+	const exact = toolIdentifiers.filter((name) => comparableName(name) === wanted);
+	const close =
+		exact.length > 0
+			? exact
+			: toolIdentifiers.filter(
+					(name) =>
+						wanted.length > 0 &&
+						(comparableName(name).includes(wanted) || wanted.includes(comparableName(name))),
+				);
+	let message = `tools.${property} does not exist.`;
+	if (close.length > 0) {
+		message += ` Did you mean ${close.slice(0, 5).map((name) => `tools.${name}`).join(", ")}?`;
+	} else if (toolIdentifiers.length === 0) {
+		message += " No external or MCP tools are currently available in this session.";
+	} else if (toolIdentifiers.length <= 20) {
+		message += ` Available: ${toolIdentifiers.join(", ")}.`;
+	}
+	message += ` ALL_TOOLS lists every callable tool; await searchTools(query) finds tools by topic. Check for a member with "${property}" in tools.`;
+	return new TypeError(message);
+}
+
+function sendIpc(message) {
+	if (!process.connected || typeof process.send !== "function") return false;
+	try {
+		process.send(message);
+		return true;
+	} catch {
+		/* Ignore broken IPC during teardown. */
+		return false;
+	}
+}
+
+function sendIpcWithJsonFallback(message, jsonFallbackMessage) {
+	if (!process.connected || typeof process.send !== "function") return;
+	try {
+		process.send(message);
+	} catch (error) {
+		if (!process.connected || error?.code === "ERR_IPC_CHANNEL_CLOSED" || error?.code === "EPIPE") return;
+		try {
+			process.send(jsonFallbackMessage());
+		} catch {
+			/* Ignore broken IPC during teardown. */
+		}
+	}
+}
+
+const jsonClone = (value) => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)));
+
+const scope = new AsyncLocalStorage();
+const input = new PassThrough();
+const output = new PassThrough();
+output.resume();
+
+const replServer = repl.start({
+	input,
+	output,
+	terminal: false,
+	prompt: "",
+	useGlobal: false,
+	ignoreUndefined: true,
+	breakEvalOnSigint: true,
+});
+
+// Keep the child alive on SIGINT so breakEvalOnSigint interrupts synchronous JS loops
+// without killing the REPL process. Guard removeAllListeners("SIGINT") and deduplicate
+// keepAliveSigint because node:repl saves/removes/re-adds SIGINT listeners on every eval.
+const keepAliveSigint = () => {};
+const originalRemoveAllListeners = process.removeAllListeners.bind(process);
+const originalOn = process.on.bind(process);
+const originalAddListener = process.addListener.bind(process);
+process.removeAllListeners = function guardedRemoveAllListeners(eventName) {
+	if (eventName === "SIGINT") {
+		const userListeners = process.listeners("SIGINT").filter((fn) => fn !== keepAliveSigint);
+		for (const fn of userListeners) process.removeListener("SIGINT", fn);
+		return process;
+	}
+	return originalRemoveAllListeners(eventName);
+};
+process.on = function guardedOn(eventName, listener) {
+	if (eventName === "SIGINT" && listener === keepAliveSigint && process.listeners("SIGINT").includes(keepAliveSigint)) {
+		return process;
+	}
+	return originalOn(eventName, listener);
+};
+process.addListener = function guardedAddListener(eventName, listener) {
+	if (eventName === "SIGINT" && listener === keepAliveSigint && process.listeners("SIGINT").includes(keepAliveSigint)) {
+		return process;
+	}
+	return originalAddListener(eventName, listener);
+};
+originalOn("SIGINT", keepAliveSigint);
+
+// Replace node:repl's non-writable WebCrypto accessor with a plain writable property
+// so `var crypto = require('node:crypto')` works without throwing ERR_INVALID_THIS.
+Object.defineProperty(replServer.context, "crypto", {
+	value: globalThis.crypto,
+	writable: true,
+	configurable: true,
+});
+
+const envRequire = envPkg ? createRequire(envPkg) : undefined;
+const envImportParent = envPkg ? pathToFileURL(envPkg).href : undefined;
+let cachedCwdForRequire = "";
+let cachedCwdRequire;
+const currentCwdRequire = () => {
+	const cwd = process.cwd();
+	if (cwd !== cachedCwdForRequire || !cachedCwdRequire) {
+		cachedCwdForRequire = cwd;
+		cachedCwdRequire = createRequire(resolve(cwd, "pi-repl-cell.mjs"));
+	}
+	return cachedCwdRequire;
+};
+const baseRequire = envRequire ?? currentCwdRequire();
+
+const replRequire = Object.assign(
+	(specifier) => {
+		if (envRequire && isBareSpecifier(specifier)) {
+			try {
+				return envRequire(specifier);
+			} catch (error) {
+				if (error?.code !== "MODULE_NOT_FOUND") throw error;
+			}
+		}
+		return currentCwdRequire()(specifier);
+	},
+	{
+		resolve: Object.assign(
+			(specifier, opts) => {
+				if (envRequire && isBareSpecifier(specifier)) {
+					try {
+						return envRequire.resolve(specifier, opts);
+					} catch (error) {
+						if (error?.code !== "MODULE_NOT_FOUND") throw error;
+					}
+				}
+				return currentCwdRequire().resolve(specifier, opts);
+			},
+			{
+				paths: (specifier) => [
+					...(envRequire ? (envRequire.resolve.paths(specifier) ?? []) : []),
+					...(currentCwdRequire().resolve.paths(specifier) ?? []),
+				],
+			},
+		),
+		cache: baseRequire.cache,
+		extensions: baseRequire.extensions,
+		main: baseRequire.main,
+	},
+);
+
+replServer.context.require = replRequire;
+if (Array.isArray(replServer.context.module?.paths)) {
+	const merged = [
+		...(envDir ? [resolve(envDir, "node_modules")] : []),
+		...(currentCwdRequire().resolve.paths("x") ?? []),
+		...replServer.context.module.paths,
+	];
+	replServer.context.module.paths.splice(0, replServer.context.module.paths.length, ...new Set(merged));
+}
+
+const initialReplReferrer = pathToFileURL(resolve(process.cwd(), "repl")).href;
+let cachedCwdForImport = "";
+let cachedCellImportParent = "";
+let cachedReplDefaultReferrer = "";
+
+function getCwdImportReferrers() {
+	const cwd = process.cwd();
+	if (cwd !== cachedCwdForImport) {
+		cachedCwdForImport = cwd;
+		cachedCellImportParent = pathToFileURL(resolve(cwd, "pi-repl-cell.mjs")).href;
+		cachedReplDefaultReferrer = pathToFileURL(resolve(cwd, "repl")).href;
+	}
+	return { cellImportParent: cachedCellImportParent, replDefaultReferrer: cachedReplDefaultReferrer };
+}
+
+registerHooks({
+	resolve(specifier, context, nextResolve) {
+		const parentURL = context.parentURL;
+		if (
+			!parentURL ||
+			(parentURL !== initialReplReferrer &&
+				!parentURL.endsWith("/repl") &&
+				!parentURL.endsWith("/pi-repl-cell.mjs") &&
+				!CELL_REFERRER_RE.test(parentURL))
+		) {
+			return nextResolve(specifier, context);
+		}
+		if (!scope.getStore()) return nextResolve(specifier, context);
+		const { cellImportParent, replDefaultReferrer } = getCwdImportReferrers();
+		if (
+			parentURL === initialReplReferrer ||
+			parentURL === replDefaultReferrer ||
+			parentURL === cellImportParent ||
+			CELL_REFERRER_RE.test(parentURL)
+		) {
+			if (envImportParent && isBareSpecifier(specifier)) {
+				try {
+					return nextResolve(specifier, { ...context, parentURL: envImportParent });
+				} catch (error) {
+					if (error?.code !== "ERR_MODULE_NOT_FOUND") throw error;
+				}
+			}
+			return nextResolve(specifier, { ...context, parentURL: cellImportParent });
+		}
+		return nextResolve(specifier, context);
+	},
+});
+
+const evalFn = replServer.eval.bind(replServer);
+let activeSpan;
+let nextHostCallId = 1;
+const EMPTY_FROZEN_TOOLS = Object.freeze([]);
+let cachedCatalog = {
+	toolIdentifiers: [],
+	toolNameSet: new Set(),
+	allTools: EMPTY_FROZEN_TOOLS,
+};
+
+function flushPendingText(span) {
+	if (!span) return;
+	if (span.flushHandle !== undefined) {
+		clearImmediate(span.flushHandle);
+		span.flushHandle = undefined;
+	}
+	if (span.pendingTextParts.length === 0) return;
+	const text = span.pendingTextParts.length === 1 ? span.pendingTextParts[0] : span.pendingTextParts.join("");
+	span.pendingTextParts.length = 0;
+	span.pendingTextChars = 0;
+	sendIpc({ type: "output", cellId: span.cellId, item: { type: "stream", text } });
+}
+
+function scheduleTextFlush(span) {
+	if (span.pendingTextChars >= OUTPUT_FLUSH_THRESHOLD_CHARS) {
+		flushPendingText(span);
+		return;
+	}
+	if (span.flushHandle === undefined) {
+		span.flushHandle = setImmediate(() => {
+			span.flushHandle = undefined;
+			if (!span.settled) flushPendingText(span);
+		});
+	}
+}
+
+function recordOutputQuota(span, charCount) {
+	span.outputChars += charCount;
+	span.outputItems += 1;
+	if (span.outputChars > MAX_OUTPUT_CHARS || span.outputItems > MAX_OUTPUT_ITEMS) {
+		throw new RangeError(
+			`REPL output exceeded the limit of ${MAX_OUTPUT_CHARS} characters or ${MAX_OUTPUT_ITEMS} output calls. Print a summary instead, or write large data to a file.`,
+		);
+	}
+}
+
+function pushLine(span, text) {
+	if (!span || span.settled) return;
+	recordOutputQuota(span, text.length);
+	if (span.hasText && !span.endsWithNewline) {
+		span.pendingTextParts.push("\n");
+		span.pendingTextChars += 1;
+	}
+	if (text.length > 0) {
+		span.pendingTextParts.push(text, "\n");
+		span.pendingTextChars += text.length + 1;
+	} else {
+		span.pendingTextParts.push("\n");
+		span.pendingTextChars += 1;
+	}
+	span.hasText = true;
+	span.endsWithNewline = true;
+	scheduleTextFlush(span);
+}
+
+function pushStream(span, text) {
+	if (!span || span.settled || text.length === 0) return;
+	recordOutputQuota(span, text.length);
+	span.pendingTextParts.push(text);
+	span.pendingTextChars += text.length;
+	span.hasText = true;
+	span.endsWithNewline = text.charCodeAt(text.length - 1) === 10;
+	scheduleTextFlush(span);
+}
+
+function pushOutput(span, item, charCount) {
+	if (!span || span.settled) return;
+	recordOutputQuota(span, charCount);
+	flushPendingText(span);
+	sendIpc({ type: "output", cellId: span.cellId, item });
+}
+
+function pushConsole(...args) {
+	const span = scope.getStore();
+	if (!span || span.settled) return;
+	const rendered =
+		args.length === 1 && typeof args[0] === "string"
+			? args[0]
+			: args.length === 0
+				? ""
+				: formatWithOptions({ colors: false }, ...args);
+	pushLine(span, rendered);
+}
+
+// Intercept stdout/stderr during active cells so `process.stdout.write` and imported modules'
+// console logs arrive over IPC in exact call order.
+function interceptStream(stream) {
+	const originalWrite = stream.write.bind(stream);
+	stream.write = function patchedWrite(chunk, encoding, callback) {
+		const cb = typeof encoding === "function" ? encoding : callback;
+		const enc = typeof encoding === "string" ? encoding : "utf8";
+		const span = scope.getStore() ?? activeSpan;
+		if (span && !span.settled) {
+			const text =
+				typeof chunk === "string"
+					? chunk
+					: Buffer.isBuffer(chunk)
+						? chunk.toString(enc)
+						: chunk instanceof Uint8Array
+							? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength).toString(enc)
+							: String(chunk);
+			try {
+				if (text.length > 0) pushStream(span, text);
+				if (typeof cb === "function") cb();
+				return true;
+			} catch (err) {
+				if (typeof cb === "function") cb(err);
+				throw err;
+			}
+		}
+		return originalWrite(chunk, encoding, callback);
+	};
+}
+
+interceptStream(process.stdout);
+interceptStream(process.stderr);
+
+replServer.context.console = {
+	log: (...args) => pushConsole(...args),
+	info: (...args) => pushConsole(...args),
+	warn: (...args) => pushConsole(...args),
+	error: (...args) => pushConsole(...args),
+	debug: (...args) => pushConsole(...args),
+	dir: (obj, opts) => pushConsole(inspect(obj, { ...INSPECT_OPTIONS, ...(opts ?? {}), colors: false })),
+	table: (data) => pushConsole(inspect(data, INSPECT_OPTIONS)),
+	assert: (condition, ...args) => {
+		if (!condition) pushConsole("Assertion failed:", ...args);
+	},
+};
+
+replServer.context.image = (value) => {
+	const span = scope.getStore();
+	if (!span || span.settled) return;
+	if (span.imageCount >= MAX_IMAGES_PER_CELL) {
+		throw new RangeError(`image() limit exceeded: at most ${MAX_IMAGES_PER_CELL} images per cell`);
+	}
+	const captured = parseImageInput(value, process.cwd());
+	if (span.totalImageBytes + captured.bytes.length > MAX_TOTAL_IMAGE_BYTES) {
+		throw new RangeError(
+			`image() total size exceeded the limit of ${MAX_TOTAL_IMAGE_BYTES} bytes in a single cell`,
+		);
+	}
+	span.imageCount += 1;
+	span.totalImageBytes += captured.bytes.length;
+	pushOutput(span, { type: "image", captured }, Math.ceil((captured.bytes.length * 4) / 3));
+};
+
+function requireActiveBridge(callerName) {
+	const span = scope.getStore();
+	if (!span) throw new Error(`${callerName} cannot run outside an active REPL cell.`);
+	if (span.settled) throw new Error("Node REPL cell has already finished; tool calls cannot run outside an active cell");
+	if (!span.hasBridge) throw new Error(`${callerName} requires an active Pi session context.`);
+	return span;
+}
+
+function invokeHost(span, payload) {
+	flushPendingText(span);
+	const callId = nextHostCallId++;
+	return new Promise((resolveCall, rejectCall) => {
+		span.pendingHostCalls.set(callId, { resolve: resolveCall, reject: rejectCall });
+		const message = { type: "host_call", cellId: span.cellId, callId, ...payload };
+		sendIpcWithJsonFallback(message, () => ({
+			...message,
+			...(payload.args !== undefined ? { args: jsonClone(payload.args) } : {}),
+			...(payload.options !== undefined ? { options: jsonClone(payload.options) } : {}),
+		}));
+	});
+}
+
+const toolsProxy = new Proxy(Object.create(null), {
+	get(_target, property) {
+		if (typeof property !== "string" || property === "then" || property === "toJSON") return undefined;
+		if (property in Object.prototype) return Reflect.get(Object.prototype, property);
+		const span = requireActiveBridge(`tools.${property}`);
+		if (!span.toolNameSet.has(property)) throw missingToolError(property, span.toolIdentifiers);
+		let fn = span.callers.get(property);
+		if (!fn) {
+			fn = async (args = {}) => {
+				if (span.settled) {
+					throw new Error("Node REPL cell has already finished; tool calls cannot run outside an active cell");
+				}
+				return invokeHost(span, { kind: "tool", name: property, args: args ?? {} });
+			};
+			span.callers.set(property, fn);
+		}
+		return fn;
+	},
+	has(_target, property) {
+		if (typeof property !== "string") return false;
+		const span = scope.getStore();
+		return Boolean(span && !span.settled && span.toolNameSet.has(property));
+	},
+	ownKeys() {
+		const span = scope.getStore();
+		return span && !span.settled ? [...span.toolIdentifiers] : [];
+	},
+	getOwnPropertyDescriptor(_target, property) {
+		if (typeof property !== "string") return undefined;
+		const span = scope.getStore();
+		if (!span || span.settled || !span.toolNameSet.has(property)) return undefined;
+		return { enumerable: true, configurable: true, value: toolsProxy[property] };
+	},
+});
+
+Object.defineProperties(replServer.context, {
+	tools: { value: toolsProxy, enumerable: true, configurable: true },
+	ALL_TOOLS: { get: () => scope.getStore()?.allTools ?? EMPTY_FROZEN_TOOLS, enumerable: true, configurable: true },
+	searchTools: {
+		value: (query, opts) => invokeHost(requireActiveBridge("searchTools()"), { kind: "searchTools", query, options: opts }),
+		enumerable: true,
+		configurable: true,
+	},
+	describeTool: {
+		value: (name) => invokeHost(requireActiveBridge("describeTool()"), { kind: "describeTool", name }),
+		enumerable: true,
+		configurable: true,
+	},
+	describeNamespace: {
+		value: (name) => invokeHost(requireActiveBridge("describeNamespace()"), { kind: "describeNamespace", name }),
+		enumerable: true,
+		configurable: true,
+	},
+});
+
+const onRuntimeError = (err) => {
+	const span = scope.getStore() ?? activeSpan;
+	if (span && !span.settled) span.finish(err);
+};
+replServer._domain?.removeAllListeners?.("error");
+replServer._domain?.on("error", onRuntimeError);
+process.on("uncaughtException", onRuntimeError);
+process.on("unhandledRejection", onRuntimeError);
+process.on("disconnect", () => process.exit(0));
+
+function handleExecute({ cellId, code, hasBridge, catalog }) {
+	if (catalog) {
+		const toolIdentifiers = catalog.toolIdentifiers ?? [];
+		const rawToolNames = catalog.rawToolNames ?? [];
+		const frozenTools = Object.freeze(
+			(catalog.allTools ?? []).map((t) => Object.freeze({ name: t.name, description: t.description })),
+		);
+		cachedCatalog = {
+			toolIdentifiers,
+			toolNameSet: new Set([...toolIdentifiers, ...rawToolNames]),
+			allTools: frozenTools,
+		};
+	}
+	const activeCatalog = hasBridge
+		? cachedCatalog
+		: { toolIdentifiers: [], toolNameSet: new Set(), allTools: EMPTY_FROZEN_TOOLS };
+	const span = {
+		cellId,
+		hasBridge: Boolean(hasBridge),
+		toolIdentifiers: activeCatalog.toolIdentifiers,
+		toolNameSet: activeCatalog.toolNameSet,
+		allTools: activeCatalog.allTools,
+		callers: new Map(),
+		pendingHostCalls: new Map(),
+		pendingTextParts: [],
+		pendingTextChars: 0,
+		flushHandle: undefined,
+		hasText: false,
+		endsWithNewline: false,
+		outputChars: 0,
+		outputItems: 0,
+		imageCount: 0,
+		totalImageBytes: 0,
+		settled: false,
+		finish(error) {
+			if (span.settled) return;
+			span.settled = true;
+			if (activeSpan === span) activeSpan = undefined;
+			flushPendingText(span);
+			for (const pending of span.pendingHostCalls.values()) {
+				pending.reject(new Error("Node REPL cell finished before tool call completed"));
+			}
+			span.pendingHostCalls.clear();
+			try {
+				sendIpc({ type: "done", cellId, rssBytes: process.memoryUsage.rss(), ok: !error, ...(error ? { error: formatReplError(error) } : {}) });
+			} catch (renderFailure) {
+				sendIpc({
+					type: "done",
+					cellId,
+					ok: false,
+					error: `Node REPL result rendering failed: ${formatReplError(renderFailure)}`,
+				});
+			}
+		},
+	};
+
+	activeSpan = span;
+	const cellFilename = resolve(process.cwd(), `pi-repl-cell-${cellId}.mjs`);
+	scope.run(span, () => {
+		try {
+			evalFn(`${code}\n`, replServer.context, cellFilename, (err, value) => {
+				if (value && typeof value.then === "function") Promise.resolve(value).catch(() => {});
+				span.finish(err ? replError(err, code, cellFilename) : undefined);
+			});
+		} catch (err) {
+			span.finish(replError(err, code, cellFilename));
+		}
+	});
+}
+
+function handleHostReply({ cellId, callId, ok, value, error }) {
+	const span = activeSpan;
+	if (!span || span.cellId !== cellId) return;
+	const pending = span.pendingHostCalls.get(callId);
+	if (!pending) return;
+	span.pendingHostCalls.delete(callId);
+	if (ok) {
+		pending.resolve(value);
+		return;
+	}
+	if (error instanceof Error) {
+		pending.reject(error);
+		return;
+	}
+	const err = new Error(error?.message ?? "Host tool call failed");
+	if (error?.name) err.name = error.name;
+	if (error?.stack) err.stack = error.stack;
+	if (error?.code !== undefined) err.code = error.code;
+	pending.reject(err);
+}
+
+function handleCancel({ cellId, error }) {
+	const span = activeSpan;
+	if (!span || span.cellId !== cellId || span.settled) return;
+	const cancelErr = Object.assign(
+		new Error(typeof error === "string" && error ? error : "Node REPL cell interrupted"),
+		{ name: "TimeoutError" },
+	);
+	span.finish(cancelErr);
+}
+
+process.on("message", (message) => {
+	if (!message || typeof message !== "object") return;
+	if (message.type === "execute") handleExecute(message);
+	else if (message.type === "cancel") handleCancel(message);
+	else if (message.type === "host_reply") handleHostReply(message);
+	else if (message.type === "shutdown") {
+		replServer.close();
+		input.end();
+		output.end();
+		process.exit(0);
+	}
+});
