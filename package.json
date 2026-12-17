@@ -6,7 +6,7 @@
   "description": "Persistent, process-isolated JavaScript REPL tools for Pi and OpenCode.",
   "repository": {
     "type": "git",
-    "url": "https://github.com/FibonaAI/repl-mode.git"
+    "url": "git+https://github.com/FibonaAI/repl-mode.git"
   },
   "main": "./opencode/index.mjs",
   "exports": {

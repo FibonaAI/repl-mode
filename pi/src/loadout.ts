@@ -158,7 +158,7 @@ function constraintTags(schema: unknown): string {
 			? [property, branch as Record<string, unknown>]
 			: [property];
 
-	const schemas = branches.map((entry) => ({
+	const schemas: Record<string, unknown>[] = branches.map((entry) => ({
 		...entry,
 		...(entry.exclusiveMinimum === true ? { minimum: undefined, exclusiveMinimum: entry.minimum } : {}),
 		...(entry.exclusiveMaximum === true ? { maximum: undefined, exclusiveMaximum: entry.maximum } : {}),

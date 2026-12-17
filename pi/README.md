@@ -1,20 +1,22 @@
 # pi-repl-mode
 
-A Pi extension that replaces built-in stateless `codemode` with a **persistent, process-isolated Node.js REPL**.
+**English** · [简体中文](https://github.com/FibonaAI/repl-mode/blob/main/pi/README.zh-CN.md)
+
+The Pi extension for [REPL Mode](https://github.com/FibonaAI/repl-mode), replacing Pi's built-in stateless `codemode` with a **persistent, process-isolated Node.js REPL**. See the [blog post](https://github.com/FibonaAI/repl-mode/blob/main/docs/blog.md) for design and benchmarks.
 
 ## Features
 
 - **Persistent Node.js REPL**: Isolated child process with standard Node.js APIs, top-level `await`, and state preserved across turns.
 - **Three modes** (`on` → `only` → `pure`):
-  - `on` — Like Pi's `codemode: on` (`+codemode`); keep direct tools and add `codemode`.
-  - `only` — Like Pi's `codemode: only`; hide direct tools and call them via `tools.*` inside `codemode`.
-  - `pure` *(default)* — Like `only`, without Pi's built-in tools in the REPL; use Node.js APIs directly.
+  - `on`: Like Pi's `codemode: on` (`+codemode`); keep direct tools and add `codemode`.
+  - `only`: Like Pi's `codemode: only`; hide direct tools and call them via `tools.*` inside `codemode`.
+  - `pure` *(default)*: Like `only`, without Pi's built-in tools in the REPL; use Node.js APIs directly.
 - **Images, MCP & extension tools**: `image()`, MCP, and extension tools are always available inside `codemode` (directly callable only in `on`).
 - **Optional `$REPL_ENV`**: Disabled by default; lets the REPL install npm packages without modifying project dependencies.
 
 ## Install
 
-Requires Pi `1.6.0+`.
+Requires Pi `1.6.0+` and Node.js `22.19.0+`.
 
 ```bash
 pi install npm:pi-repl-mode
@@ -44,7 +46,7 @@ Works out of the box (`mode: "pure"`). Optional settings live under `replMode` i
 | Extension tools | `direct` *(default)* | Direct + `codemode` | `codemode` only | `codemode` only |
 | Extension tools | `codemode` / `deferred` | `codemode` only¹ | `codemode` only | `codemode` only |
 | Extension tools | `model-only` | Direct only | Direct only | Direct only |
-| `image(input)` *(REPL global)* | — | `codemode` only | `codemode` only | `codemode` only |
+| `image(input)` *(REPL global)* | - | `codemode` only | `codemode` only | `codemode` only |
 
 Inside `codemode`, Pi built-in, MCP, and extension tools are called via `tools.<name>(args)`, while `image(input)` is a REPL global.  
 ¹ `deferred` tools are discovered via `searchTools()` / `describeTool()` inside `codemode` (and can also be loaded for direct calls in `on` if Pi's `tool_search` is active).
@@ -75,3 +77,7 @@ pi --repl-package-install    # enable $REPL_ENV for this session
 ```bash
 npm test   # uses local Pi install, or set PI_NODE_MODULES
 ```
+
+## License
+
+MIT

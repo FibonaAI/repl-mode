@@ -40,7 +40,7 @@ function formatExpandHint(
 	theme: Theme,
 	hidden: number,
 	noun: string,
-	keyHintFn?: (keybinding: string, description: string) => string,
+	keyHintFn?: (keybinding: "app.tools.expand", description: string) => string,
 ): string {
 	const hint = keyHintFn ? keyHintFn("app.tools.expand", "to expand") : "";
 	return hint
@@ -88,9 +88,10 @@ class VisualPreview implements Component {
 			0,
 			"start",
 		);
+		const lines = skippedCount > 0 ? [...visualLines, this.formatHint(skippedCount)] : [...visualLines];
 		this.cachedWidth = targetWidth;
-		this.cachedLines = skippedCount > 0 ? [...visualLines, this.formatHint(skippedCount)] : visualLines;
-		return this.cachedLines;
+		this.cachedLines = lines;
+		return lines;
 	}
 
 	invalidate(): void {

@@ -1,20 +1,22 @@
 # opencode-repl-mode
 
-An OpenCode v2 plugin that replaces built-in stateless Code Mode (`execute`) with a **persistent, process-isolated Bun REPL** (`codemode`). It is the OpenCode counterpart of [`pi-repl-mode`](../pi/README.md) and uses the same prompt and modes.
+**English** · [简体中文](https://github.com/FibonaAI/repl-mode/blob/main/opencode/README.zh-CN.md)
+
+The OpenCode v2 plugin for [REPL Mode](https://github.com/FibonaAI/repl-mode), replacing built-in stateless Code Mode (`execute`) with a **persistent, process-isolated Bun REPL** (`codemode`). Shares the same prompt and modes as [`pi-repl-mode`](https://github.com/FibonaAI/repl-mode/tree/main/pi). See the [blog post](https://github.com/FibonaAI/repl-mode/blob/main/docs/blog.md) for design and benchmarks.
 
 ## Features
 
 - **Persistent Bun REPL**: Runs in a child process on OpenCode's embedded Bun, with Bun and Node.js APIs, top-level `await`, and state preserved across turns.
 - **Three modes** (`on` → `only` → `pure`):
-  - `on` — keep direct tools and add `codemode`.
-  - `only` — hide direct tools and call them via `tools.*` inside `codemode`.
-  - `pure` *(default)* — like `only`, without OpenCode's built-in file/shell tools (`read`, `edit`, `patch`, `write`, `shell`, `grep`, `glob`); use Bun and Node.js APIs directly.
+  - `on`: Keep direct tools and add `codemode`.
+  - `only`: Hide direct tools and call them via `tools.*` inside `codemode`.
+  - `pure` *(default)*: Like `only`, without OpenCode's built-in file/shell tools (`read`, `edit`, `patch`, `write`, `shell`, `grep`, `glob`); use Bun and Node.js APIs directly.
 - **Images, MCP & plugin tools**: `image()`, MCP, web, skill, subagent, and other plugin tools are available inside `codemode`.
 - **Optional `$REPL_ENV`**: Disabled by default; lets the REPL install packages without modifying project dependencies.
 
 ## Install
 
-Requires OpenCode `2.4.x`.
+Requires OpenCode `2.4+`.
 
 ```bash
 opencode plugin add opencode-repl-mode

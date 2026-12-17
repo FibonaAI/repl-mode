@@ -6,7 +6,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/FibonaAI/repl-mode.git",
+    "url": "git+https://github.com/FibonaAI/repl-mode.git",
     "directory": "pi"
   },
   "homepage": "https://github.com/FibonaAI/repl-mode/tree/main/pi#readme",
@@ -26,6 +26,7 @@
   "files": [
     "src",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "scripts": {
@@ -41,6 +42,10 @@
   "pi": {
     "extensions": [
       "./src/index.ts"
-    ]
+    ],
+    "image": "https://raw.githubusercontent.com/FibonaAI/repl-mode/main/docs/assets/cover-gpt62-harnesses.png"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }

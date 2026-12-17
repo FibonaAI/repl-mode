@@ -406,7 +406,6 @@ export function createReplToolBridge(options: CreateReplToolBridgeOptions): Repl
 				try {
 					const outcome = await executeTool(tool.name, args ?? {}, {
 						signal: combinedSignal,
-						parentToolCallId: toolCallId,
 					});
 					record.id = outcome.toolCall?.id ?? record.id;
 					record.durationMs = performance.now() - startedAt;

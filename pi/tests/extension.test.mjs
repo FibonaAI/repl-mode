@@ -54,7 +54,7 @@ async function loadPiPackages() {
 	const nodeModulesDir = resolvePiNodeModules();
 	assert.ok(
 		nodeModulesDir,
-		"Could not locate @earendil-works/pi-coding-agent. Set PI_NODE_MODULES or install Pi 1.7.0+.",
+		"Could not locate @earendil-works/pi-coding-agent. Set PI_NODE_MODULES or install Pi 1.6.0+.",
 	);
 	const codingAgentPath = join(nodeModulesDir, "@earendil-works/pi-coding-agent/dist/index.js");
 	const agentCorePath = join(nodeModulesDir, "@earendil-works/pi-agent-core/dist/index.js");

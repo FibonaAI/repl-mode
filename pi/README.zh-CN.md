@@ -1,8 +1,8 @@
 # pi-repl-mode
 
-[English](README.md) · **简体中文**
+[English](https://github.com/FibonaAI/repl-mode/blob/main/pi/README.md) · **简体中文**
 
-一个 Pi 扩展，把内置的无状态 `codemode` 换成**持久、进程隔离的 Node.js REPL**。
+[REPL Mode](https://github.com/FibonaAI/repl-mode) 的 Pi 扩展，把内置的无状态 `codemode` 换成**持久、进程隔离的 Node.js REPL**。设计理念与评测见[博客文章](https://github.com/FibonaAI/repl-mode/blob/main/docs/blog.zh-CN.md)。
 
 ## 功能
 
@@ -16,7 +16,7 @@
 
 ## 安装
 
-需要 Pi `1.6.0+`。
+需要 Pi `1.6.0+` 和 Node.js `22.19.0+`。
 
 ```bash
 pi install npm:pi-repl-mode
@@ -77,3 +77,7 @@ pi --repl-package-install    # 本次会话启用 $REPL_ENV
 ```bash
 npm test   # 使用本机安装的 Pi，或设置 PI_NODE_MODULES
 ```
+
+## 许可证
+
+MIT

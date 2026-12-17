@@ -5,7 +5,7 @@
 `repl-mode` holds two independent packages that replace a coding agent's stateless code tool with a persistent, process-isolated JavaScript REPL exposed as `codemode`:
 
 - `pi/` — `pi-repl-mode`, a Pi extension (`Pi 1.6.0+`, Node.js `>=22.19.0`) running a Node.js REPL. TypeScript under `pi/src/` uses `.ts` import extensions and runs directly via Pi's loader / Node type-stripping (no build step). Peer dependencies (`@earendil-works/pi-agent-core`, `pi-ai`, `pi-coding-agent`, `pi-tui`, `typebox`) come from the host Pi.
-- `opencode/` — `opencode-repl-mode`, an OpenCode v2 plugin (`2.4.x`) in plain ESM `.mjs`, running a REPL on OpenCode's embedded Bun (`BUN_BE_BUN=1`). Zero npm dependencies.
+- `opencode/` — `opencode-repl-mode`, an OpenCode v2 plugin (`2.4+`) in plain ESM `.mjs`, running a REPL on OpenCode's embedded Bun (`BUN_BE_BUN=1`). Zero npm dependencies.
 
 The root `package.json` is private: it points `pi.extensions` at `./pi/src/index.ts` (for `pi install git:github.com/FibonaAI/repl-mode`) and `main`/`exports` at `./opencode/index.mjs` (for `opencode plugin add git+https://github.com/FibonaAI/repl-mode.git`, which rejects a package without an entrypoint), and runs all tests. Keep both entries. The packages never import each other at runtime and are published separately to npm as `pi-repl-mode` and `opencode-repl-mode`; check contents with `npm pack --dry-run` in each directory before publishing (tests and the root files are not included).
 
