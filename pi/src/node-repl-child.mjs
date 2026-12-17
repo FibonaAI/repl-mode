@@ -640,6 +640,22 @@ Object.defineProperties(replServer.context, {
 	},
 });
 
+// Node 26 removed the REPL domain and routes runtime errors to REPLServer._handleError(),
+// which only writes to the REPL output stream and never invokes the eval callback.
+// Finish the active cell directly; Node 22 has no _handleError and keeps using _domain.
+const originalHandleError =
+	typeof replServer._handleError === "function" ? replServer._handleError.bind(replServer) : undefined;
+if (originalHandleError) {
+	replServer._handleError = function handleReplRuntimeError(error) {
+		const span = scope.getStore() ?? activeSpan;
+		if (span && !span.settled) {
+			span.finish(error);
+			return;
+		}
+		return originalHandleError(error);
+	};
+}
+
 const onRuntimeError = (err) => {
 	const span = scope.getStore() ?? activeSpan;
 	if (span && !span.settled) span.finish(err);

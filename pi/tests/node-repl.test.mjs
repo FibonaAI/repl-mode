@@ -165,6 +165,34 @@ test("Node REPL unwraps Recoverable syntax errors with diagnostics and stays usa
 	assert.equal(resultText(ok), "3");
 });
 
+test("Node REPL reports runtime errors promptly and preserves state", async (t) => {
+	const { runtime } = createRuntime(t);
+
+	const init = await runtime.execute("const retainedValue = 41;");
+	assert.equal(init.isError, undefined);
+	const pidBefore = runtime.childPid;
+
+	const cases = [
+		{ code: 'throw new Error("sync-boom")', expected: /Error: sync-boom/ },
+		{ code: "missingIdentifier", expected: /ReferenceError: missingIdentifier is not defined/ },
+		{ code: 'await Promise.reject(new Error("async-boom"))', expected: /Error: async-boom/ },
+		{ code: "const retainedValue = 42;", expected: /SyntaxError: Identifier 'retainedValue' has already been declared/ },
+	];
+	for (const { code, expected } of cases) {
+		const result = await within(runtime.execute(code), 2000, `Cell did not settle: ${code}`);
+		assert.equal(result.isError, true, `Expected error for: ${code}`);
+		assert.equal(result.details.timedOut, false, `Cell timed out: ${code}`);
+		assert.equal(result.details.replReset, undefined, `REPL reset for: ${code}`);
+		assert.match(result.details.error, expected);
+		assert.match(resultText(result), expected);
+		assert.equal(runtime.childPid, pidBefore, `REPL restarted for: ${code}`);
+	}
+
+	const after = await runtime.execute("console.log(retainedValue)");
+	assert.equal(after.isError, undefined);
+	assert.equal(resultText(after), "41");
+});
+
 test("Node REPL disables $REPL_ENV by default and resolves envDir packages before cwd when envDir is provided", async (t) => {
 	const { root, cwd, outputDir } = createRuntime(t);
 	const envDir = join(root, "repl-env");
