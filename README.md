@@ -4,6 +4,8 @@
 
 Give the model as much freedom as possible: no predefined tools, just a REPL where it writes code to do all of its work.
 
+See the [blog post](docs/blog.md) for the full evaluation and analysis.
+
 ![REPL Mode: Write Code, Not Tool Calls](docs/assets/cover-gpt62-harnesses.png)
 
 ## Quick Start

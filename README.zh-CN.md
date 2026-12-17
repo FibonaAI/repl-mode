@@ -4,6 +4,8 @@
 
 给模型最大的自由度：不预制工具，让模型在 REPL 中直接写代码去做所有事。
 
+完整评测和分析见[博客文章](docs/blog.zh-CN.md)。
+
 ![REPL Mode：写代码，而不是调工具](docs/assets/cover-gpt62-harnesses.zh-CN.png)
 
 ## 快速开始
