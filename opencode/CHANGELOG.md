@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.2.0] - 2026-12-18
+
+### Added
+
+- OpenCode 2.6-aligned `# Code Mode` system prompt catalog rendering (`src/declarations.mjs`) with TypeScript signatures, parameter JSDoc/constraint tags, `Promise<Output>` return types, and `## Tools` / `Other tools` / `## Namespaces` grouping (#9).
+- OpenCode 2.6-aligned synchronous BM25F `search(query | { query?, namespace?, limit?, offset? })` global (and `tools.search(...)` alias) with field weighting, `Intl.Segmenter` Unicode/CJK tokenization, plural stemming, 4+ letter prefix matching, brevity boost, and exact path lookup (#9).
+- Guarded dot-namespace (`tools.<namespace>.<name>`), unambiguous loose case/punctuation, and callable hybrid tool/namespace routing (`src/tools-proxy.mjs`) (#9).
+- Structured `result.output` returns (passing `codemode: true` context), nested `{ type: "file" }` media attachment forwarding, `options.codemode` object metadata (`pinned`, `description`, `input`, `output`), and `ctx.permission.assert` enforcement on third-party plugin tools (#9).
+- Real stdio MCP server fixture, expanded unit and real-CLI E2E tests (OpenCode 2.4.3 & 2.6.3), and an opt-in live API smoke runner (`npm run test:smoke`) (#9).
+
+### Changed
+
+- Replaced legacy discovery globals (`ALL_TOOLS`, `searchTools`, `describeTool`, `describeNamespace`) with OpenCode-native `search(...)` (#9).
+- Aligned `inlineBudget` default to `0` (hidden direct tools and `pinned` tools are always force-inlined in `# Code Mode`) and kept `codemode.description` fixed without appending `Nested tools:` (#9).
+- Clarified top-level `var` / `function` vs `const` / `let` binding rules across REPL cells in the prompt (#8).
+
+### Fixed
+
+- Replaced only `core/codemode` in-place inside `part.metadata.experimental.instructions` instead of splicing the entire system part, preserving sibling instruction blocks (`<available_skills>`, `AGENTS.md`, date, `<env>`, temp-dir) (#9).
+- Isolated rendered `# Code Mode` catalogs per transformed `codemode` tool, rechecked cell cancellation after awaiting plugin permission assertions, and preserved ambiguity sentinels across loose alias registrations (#9).
+- Formatted uncaught REPL errors with `util.inspect` so subprocess `stdout`/`stderr`, exit status, error causes, and thrown objects are preserved (#4).
+
 ## [0.1.0] - 2026-12-17
 
 ### Added
