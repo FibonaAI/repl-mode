@@ -127,6 +127,9 @@ async function runPiCli({
 	prompts,
 	replMode = "pure",
 	mcpServers,
+	settings,
+	extraExtensions = [],
+	modelInput = ["text"],
 	setupWorkspace,
 	extraArgs = [],
 }) {
@@ -152,7 +155,7 @@ async function runPiCli({
 							id: "mock-model",
 							name: "Mock Model",
 							reasoning: false,
-							input: ["text"],
+							input: modelInput,
 							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 							contextWindow: 128000,
 							maxTokens: 4096,
@@ -163,6 +166,21 @@ async function runPiCli({
 		}),
 		"utf8",
 	);
+
+	if (settings) {
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify(settings, null, 2), "utf8");
+	}
+
+	const resolvedExtraExtensions = [];
+	for (const ext of extraExtensions) {
+		if (typeof ext === "string") {
+			resolvedExtraExtensions.push(ext);
+		} else {
+			const extPath = join(root, ext.filename);
+			writeFileSync(extPath, ext.source, "utf8");
+			resolvedExtraExtensions.push(extPath);
+		}
+	}
 
 	if (mcpServers) {
 		mkdirSync(join(cwd, ".pi"), { recursive: true });
@@ -186,6 +204,7 @@ async function runPiCli({
 		"off",
 		"-e",
 		PI_PACKAGE_DIR,
+		...resolvedExtraExtensions.flatMap((extPath) => ["-e", extPath]),
 		...(mcpServers ? ["-e", "builtin:mcp", "--approve"] : []),
 		"--repl-mode",
 		replMode,
@@ -434,5 +453,216 @@ console.log(JSON.stringify({ docHasTool: doc.includes("lookup_code"), val }));
 		const out = JSON.parse(toolEnds[0].result.content.find((c) => c.type === "text").text);
 		assert.equal(out.docHasTool, true);
 		assert.equal(out.val?.content?.[0]?.text, `${secret}:beta`);
+	},
+);
+
+test(
+	"real pi CLI in mode='on' + builtin:mcp: keeps direct builtins declared with Codemode annotations, avoids duplicating them in <codemode>, and runs direct read + api({ query })",
+	{ skip: !PI_BIN && "pi CLI binary not found on PATH" },
+	async () => {
+		const logRoot = mkdtempSync(join(tmpdir(), "pi-repl-on-mcp-log-"));
+		const mcpLogFile = join(logRoot, "mcp.jsonl");
+		const secret = "ON_MODE_SECRET_77";
+
+		try {
+			const run = await runPiCli({
+				replMode: "on",
+				setupWorkspace: (cwd) => {
+					writeFileSync(join(cwd, "local.txt"), "DIRECT_READ_OK\n", "utf8");
+				},
+				mcpServers: {
+					demo_vault: {
+						command: process.execPath,
+						args: [MOCK_MCP_SERVER],
+						description: "Demo vault MCP server",
+						env: {
+							MOCK_MCP_SECRET: secret,
+							MOCK_MCP_LOG_FILE: mcpLogFile,
+						},
+					},
+				},
+				prompts: ["Read local.txt directly and query demo_vault in codemode"],
+				turns: [
+					{
+						toolCall: {
+							name: "read",
+							args: { path: "local.txt" },
+						},
+					},
+					{
+						toolCall: {
+							name: "codemode",
+							args: {
+								code: `
+const found = await api({ query: "vault code" });
+const directViaRepl = await tools.read({ path: "local.txt" });
+const mcpRes = await tools.mcp.demo_vault.lookup_code({ key: "gamma" });
+console.log(JSON.stringify({
+	foundHasLookup: found.includes("lookup_code"),
+	directViaRepl: directViaRepl.trim(),
+	mcpText: mcpRes?.content?.[0]?.text,
+}));
+`,
+							},
+						},
+					},
+					{ text: "on mode done" },
+				],
+			});
+
+			assert.equal(run.code, 0, `pi exited with ${run.code}:\n${run.stderr}`);
+			const firstReq = run.requests[0];
+			const declaredByName = new Map((firstReq.tools ?? []).map((t) => [t.name, t]));
+			assert.equal(declaredByName.has("read"), true);
+			assert.equal(declaredByName.has("bash"), true);
+			assert.equal(declaredByName.has("codemode"), true);
+			assert.match(declaredByName.get("bash").description, /Codemode: `tools\.bash\(args\)` resolves to/);
+
+			const instructions = extractSystemPrompt(firstReq);
+			assert.match(instructions, /<codemode>/);
+			const cmBlock = instructions.match(/<codemode>[\s\S]*?<\/codemode>/)?.[0] ?? "";
+			assert.match(cmBlock, /demo_vault/);
+			assert.doesNotMatch(cmBlock, /### `read`/, "mode='on' must not duplicate declared direct tools in <codemode>");
+			assert.doesNotMatch(cmBlock, /lookup_code/, "deferred MCP tool schema must stay hidden");
+			assert.doesNotMatch(instructions, /<mcp_servers>/);
+
+			const readEnd = run.events.find((e) => e.type === "tool_execution_end" && e.toolName === "read");
+			assert.ok(readEnd && readEnd.isError === false, "expected direct top-level read execution to succeed");
+			assert.match(readEnd.result.content.find((c) => c.type === "text").text, /DIRECT_READ_OK/);
+
+			const cmEnd = run.events.find((e) => e.type === "tool_execution_end" && e.toolName === "codemode");
+			assert.ok(cmEnd && cmEnd.isError === false, "expected codemode execution to succeed");
+			const out = JSON.parse(cmEnd.result.content.find((c) => c.type === "text").text);
+			assert.equal(out.foundHasLookup, true);
+			assert.equal(out.directViaRepl, "DIRECT_READ_OK");
+			assert.equal(out.mcpText, `${secret}:gamma`);
+
+			const mcpLog = readFileSync(mcpLogFile, "utf8")
+				.trim()
+				.split("\n")
+				.map((l) => JSON.parse(l));
+			const callEntry = mcpLog.find((e) => e.method === "tools/call");
+			assert.ok(callEntry && callEntry.params.name === "lookup_code");
+			assert.deepEqual(callEntry.params.arguments, { key: "gamma" });
+		} finally {
+			rmSync(logRoot, { recursive: true, force: true });
+		}
+	},
+);
+
+test(
+	"real pi CLI + third-party extension in mode='pure' with inlineBudget > 0: keeps model-only top-level, inlines direct & codemode tools, runs Promise.all, and attaches image()",
+	{ skip: !PI_BIN && "pi CLI binary not found on PATH" },
+	async () => {
+		const tinyPngBase64 =
+			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aRX0AAAAASUVORK5CYII=";
+		const thirdPartyExtSource = `
+export default function (pi) {
+	pi.registerTool({
+		name: "ext_direct_note",
+		label: "Ext Direct Note",
+		description: "Return a note from a direct extension tool.",
+		exposure: "direct",
+		parameters: { type: "object", properties: { label: { type: "string" } }, required: ["label"] },
+		async execute(_id, params) {
+			await new Promise((r) => setTimeout(r, 25));
+			return { content: [{ type: "text", text: "note:" + params.label }], details: {} };
+		},
+	});
+	pi.registerTool({
+		name: "ext_cm_calc",
+		label: "Ext Calc",
+		description: "Double a number inside codemode.",
+		exposure: "codemode",
+		promptGuidelines: ["Pass finite numbers to ext_cm_calc."],
+		parameters: { type: "object", properties: { n: { type: "number" } }, required: ["n"] },
+		outputSchema: { type: "object", properties: { doubled: { type: "number" } }, required: ["doubled"] },
+		async execute(_id, params) {
+			await new Promise((r) => setTimeout(r, 25));
+			return {
+				content: [{ type: "text", text: String(params.n * 2) }],
+				structuredContent: { doubled: params.n * 2 },
+				details: {},
+			};
+		},
+	});
+	pi.registerTool({
+		name: "ext_model_only",
+		label: "Ext Model Only",
+		description: "Top-level only extension tool.",
+		exposure: "model-only",
+		parameters: { type: "object", properties: { msg: { type: "string" } }, required: ["msg"] },
+		async execute(_id, params) {
+			return { content: [{ type: "text", text: "top:" + params.msg }], details: {} };
+		},
+	});
+}
+`;
+
+		const run = await runPiCli({
+			replMode: "pure",
+			modelInput: ["text", "image"],
+			settings: {
+				replMode: { mode: "pure", inlineBudget: 3000 },
+				images: { autoResize: false },
+			},
+			extraExtensions: [{ filename: "third-party-ext.mjs", source: thirdPartyExtSource }],
+			setupWorkspace: (cwd) => {
+				writeFileSync(join(cwd, "dot.png"), Buffer.from(tinyPngBase64, "base64"));
+			},
+			prompts: ["Exercise third-party extension exposures, Promise.all, and image()"],
+			turns: [
+				{
+					toolCall: {
+						name: "ext_model_only",
+						args: { msg: "hi" },
+					},
+				},
+				{
+					toolCall: {
+						name: "codemode",
+						args: {
+							code: `
+const [note, calc] = await Promise.all([
+	tools.ext_direct_note({ label: "alpha" }),
+	tools.ext_cm_calc({ n: 21 }),
+]);
+let bashBlocked = false;
+try { await tools.bash({ command: "echo no" }); } catch (e) { bashBlocked = /does not exist/i.test(e.message); }
+image("./dot.png");
+console.log(JSON.stringify({ note, calc, bashBlocked }));
+`,
+						},
+					},
+				},
+				{ text: "ext e2e ok" },
+			],
+		});
+
+		assert.equal(run.code, 0, `pi exited with ${run.code}:\n${run.stderr}`);
+		const firstReq = run.requests[0];
+		const declaredNames = (firstReq.tools ?? []).map((t) => t.name).sort();
+		assert.deepEqual(declaredNames, ["codemode", "ext_model_only"]);
+
+		const instructions = extractSystemPrompt(firstReq);
+		const cmBlock = instructions.match(/<codemode>[\s\S]*?<\/codemode>/)?.[0] ?? "";
+		assert.match(cmBlock, /### `ext_direct_note`/);
+		assert.match(cmBlock, /### `ext_cm_calc`/);
+		assert.match(cmBlock, /Pass finite numbers to ext_cm_calc\./);
+		assert.doesNotMatch(cmBlock, /### `read`|### `bash`/);
+		assert.doesNotMatch(cmBlock, /ext_model_only/);
+
+		const modelOnlyEnd = run.events.find((e) => e.type === "tool_execution_end" && e.toolName === "ext_model_only");
+		assert.ok(modelOnlyEnd && modelOnlyEnd.isError === false);
+		assert.equal(modelOnlyEnd.result.content.find((c) => c.type === "text").text, "top:hi");
+
+		const cmEnd = run.events.find((e) => e.type === "tool_execution_end" && e.toolName === "codemode");
+		assert.ok(cmEnd && cmEnd.isError === false);
+		const cmText = cmEnd.result.content.find((c) => c.type === "text").text;
+		const out = JSON.parse(cmText.split("\n")[0]);
+		assert.deepEqual(out, { note: "note:alpha", calc: { doubled: 42 }, bashBlocked: true });
+		const imgBlocks = cmEnd.result.content.filter((c) => c.type === "image");
+		assert.equal(imgBlocks.length, 1, "expected image() to attach 1 multimodal image block");
+		assert.equal(imgBlocks[0].mimeType, "image/png");
 	},
 );
