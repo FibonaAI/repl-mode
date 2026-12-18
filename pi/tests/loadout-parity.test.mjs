@@ -1,77 +1,90 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { renderToolSection } from "../src/loadout.ts";
+import {
+	resolvePiNodeModules,
+	stripSourceMapComment,
+	VENDORED_FILES,
+} from "../scripts/sync-pi-codemode.mjs";
+import { createReplCodemodeSection } from "../src/loadout.ts";
 
-// `src/loadout.ts` mirrors the schema rendering of `@earendil-works/pi-codemode/declarations`
-// (Pi's built-in codemode catalog). Pi's extension loader does not alias `pi-codemode`, so the
-// renderer is copied instead of imported; this test fails when a Pi upgrade changes the upstream
-// rendering so the copy can be re-synced.
+// `src/vendor/pi-codemode/` holds a read-only copy of the zero-dependency subset of
+// `@earendil-works/pi-codemode` (names, declarations, ranking, discovery). This test fails when
+// a Pi upgrade changes upstream files so `node pi/scripts/sync-pi-codemode.mjs` can re-sync them.
 
-function resolvePiNodeModules() {
-	const candidates = [];
-	if (process.env.PI_NODE_MODULES?.trim()) candidates.push(resolve(process.env.PI_NODE_MODULES.trim()));
-	const agentDir = process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent");
-	const versionFile = join(agentDir, "install", "current-version");
-	if (existsSync(versionFile)) {
-		const version = readFileSync(versionFile, "utf8").trim();
-		if (version) candidates.push(join(agentDir, "install", "releases", version, "node_modules"));
-	}
-	return candidates.find((dir) =>
-		existsSync(join(dir, "@earendil-works/pi-codemode/dist/declarations.js")) &&
-		existsSync(join(dir, "@earendil-works/pi-coding-agent/dist/core/tools/index.js")),
-	);
-}
-
-const SYNTHETIC_MCP_TOOL = {
-	name: "mcp__demo__search",
-	description: "Search demo records.",
-	parameters: {
-		type: "object",
-		required: ["query"],
-		properties: {
-			query: { type: "string", description: "Search text\nsecond line", minLength: 1, maxLength: 200 },
-			limit: { anyOf: [{ type: "integer", minimum: 1, maximum: 100 }, { type: "null" }], default: 20 },
-			filter: { $ref: "#/$defs/Filter" },
-			tags: { type: "array", items: { type: "string" }, uniqueItems: true, maxItems: 8 },
-			mode: { enum: ["fast", "full"], deprecated: true },
-		},
-		$defs: {
-			Filter: {
-				type: "object",
-				properties: { since: { type: "string", format: "date-time" }, score: { type: "number", exclusiveMinimum: 0 } },
-			},
-		},
-	},
-	outputSchema: {
-		type: "object",
-		required: ["results"],
-		properties: { results: { type: "array", items: { type: "object", properties: { id: { type: "string" } } } } },
-	},
-};
-
+const VENDOR_DIR = resolve(fileURLToPath(new URL("../src/vendor/pi-codemode", import.meta.url)));
 const piNodeModules = resolvePiNodeModules();
 
-test("nested catalog sections match Pi codemode renderToolSample", { skip: !piNodeModules && "Pi install not found; set PI_NODE_MODULES" }, async () => {
-	const [{ renderToolSample }, { createAllTools }] = await Promise.all([
-		import(pathToFileURL(join(piNodeModules, "@earendil-works/pi-codemode/dist/declarations.js")).href),
-		import(pathToFileURL(join(piNodeModules, "@earendil-works/pi-coding-agent/dist/core/tools/index.js")).href),
-	]);
-	const tools = [...Object.values(createAllTools(tmpdir())), SYNTHETIC_MCP_TOOL];
-	assert.ok(tools.length >= 8);
-	for (const tool of tools) {
-		const ours = renderToolSection(tool);
-		const body = ours.slice(ours.indexOf("\n") + 1);
-		const upstream = renderToolSample({
-			name: tool.name,
-			description: tool.description,
-			inputSchema: tool.parameters,
-			outputSchema: tool.outputSchema ?? { type: "string" },
-		}).trim();
-		assert.equal(body, upstream, `catalog section for ${tool.name} drifted from pi-codemode`);
-	}
-});
+test(
+	"vendored pi-codemode files match installed @earendil-works/pi-codemode byte for byte",
+	{ skip: !piNodeModules && "Pi install not found; set PI_NODE_MODULES" },
+	() => {
+		const upstreamDist = join(piNodeModules, "@earendil-works/pi-codemode/dist");
+		for (const file of VENDORED_FILES) {
+			const vendored = readFileSync(join(VENDOR_DIR, file), "utf8");
+			const upstream = stripSourceMapComment(readFileSync(join(upstreamDist, file), "utf8"));
+			assert.equal(
+				vendored,
+				upstream,
+				`pi/src/vendor/pi-codemode/${file} drifted from installed @earendil-works/pi-codemode; run node pi/scripts/sync-pi-codemode.mjs`,
+			);
+		}
+	},
+);
+
+test(
+	"createReplCodemodeSection in mode='only' matches Pi 1.10 createCodemodeSection byte for byte",
+	{ skip: !piNodeModules && "Pi install not found; set PI_NODE_MODULES" },
+	async () => {
+		const upstreamToolPath = join(
+			piNodeModules,
+			"@earendil-works/pi-coding-agent/dist/extensions/codemode/tool.js",
+		);
+		if (!existsSync(upstreamToolPath)) return;
+		const [{ createCodemodeSection }, { createAllTools }] = await Promise.all([
+			import(pathToFileURL(upstreamToolPath).href),
+			import(pathToFileURL(join(piNodeModules, "@earendil-works/pi-coding-agent/dist/core/tools/index.js")).href),
+		]);
+
+		const builtins = Object.values(createAllTools(tmpdir())).map((tool) => ({
+			...tool,
+			exposure: "direct",
+			promptGuidelines: [],
+		}));
+		const tools = [
+			...builtins,
+			{
+				name: "helper_tool",
+				description: "Standalone helper tool.",
+				parameters: { type: "object", properties: { q: { type: "string" } }, required: ["q"] },
+				exposure: "codemode",
+				promptGuidelines: ["Keep queries concise."],
+			},
+			{
+				name: "mcp__vault__lookup",
+				description: "Lookup a secret.",
+				parameters: { type: "object", properties: { key: { type: "string" } }, required: ["key"] },
+				exposure: "deferred",
+				namespace: { name: "vault", description: "Secrets vault" },
+				promptGuidelines: [],
+			},
+		];
+		const pending = [
+			{
+				namespace: { name: "mcp__slow", aliases: ["slow"], description: "Slow MCP server" },
+				ready: Promise.resolve(),
+			},
+		];
+		const active = new Set(["read", "bash"]);
+
+		for (const budget of [0, 3000]) {
+			const ours = createReplCodemodeSection(tools, pending, active, "only", budget);
+			const theirs = createCodemodeSection(tools, pending, active, "only", budget);
+			assert.equal(ours, theirs, `createReplCodemodeSection(only, budget=${budget}) drifted from Pi`);
+		}
+	},
+);

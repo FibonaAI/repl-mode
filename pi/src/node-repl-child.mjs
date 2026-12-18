@@ -8,6 +8,7 @@ import { PassThrough } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { formatWithOptions, inspect, types } from "node:util";
 import { Script } from "node:vm";
+import { defineToolGlobals, EMPTY_FROZEN_TOOLS, segmentsOf } from "./tools-proxy.mjs";
 
 const MAX_OUTPUT_CHARS = 16 * 1024 * 1024;
 const MAX_OUTPUT_ITEMS = 100_000;
@@ -37,7 +38,6 @@ const isBareSpecifier = (specifier) =>
 	!specifier.startsWith("#") &&
 	!/^[a-zA-Z][a-zA-Z\d+.-]*:/.test(specifier);
 
-const comparableName = (name) => name.toLowerCase().replace(/[^a-z0-9]/g, "");
 
 function detectImageMimeType(buf) {
 	if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return "image/jpeg";
@@ -205,29 +205,6 @@ function formatReplError(error) {
 	} catch {
 		return "Node REPL error could not be rendered";
 	}
-}
-
-function missingToolError(property, toolIdentifiers) {
-	const wanted = comparableName(property);
-	const exact = toolIdentifiers.filter((name) => comparableName(name) === wanted);
-	const close =
-		exact.length > 0
-			? exact
-			: toolIdentifiers.filter(
-					(name) =>
-						wanted.length > 0 &&
-						(comparableName(name).includes(wanted) || wanted.includes(comparableName(name))),
-				);
-	let message = `tools.${property} does not exist.`;
-	if (close.length > 0) {
-		message += ` Did you mean ${close.slice(0, 5).map((name) => `tools.${name}`).join(", ")}?`;
-	} else if (toolIdentifiers.length === 0) {
-		message += " No external or MCP tools are currently available in this session.";
-	} else if (toolIdentifiers.length <= 20) {
-		message += ` Available: ${toolIdentifiers.join(", ")}.`;
-	}
-	message += ` ALL_TOOLS lists every callable tool; await searchTools(query) finds tools by topic. Check for a member with "${property}" in tools.`;
-	return new TypeError(message);
 }
 
 function sendIpc(message) {
@@ -431,7 +408,6 @@ registerHooks({
 
 const evalFn = replServer.eval.bind(replServer);
 let nextHostCallId = 1;
-const EMPTY_FROZEN_TOOLS = Object.freeze([]);
 let cachedCatalog = {
 	toolIdentifiers: [],
 	toolNameSet: new Set(),
@@ -602,64 +578,14 @@ function invokeHost(span, payload) {
 		sendIpcWithJsonFallback(message, () => ({
 			...message,
 			...(payload.args !== undefined ? { args: jsonClone(payload.args) } : {}),
-			...(payload.options !== undefined ? { options: jsonClone(payload.options) } : {}),
 		}));
 	});
 }
 
-const toolsProxy = new Proxy(Object.create(null), {
-	get(_target, property) {
-		if (typeof property !== "string" || property === "then" || property === "toJSON") return undefined;
-		if (property in Object.prototype) return Reflect.get(Object.prototype, property);
-		const span = requireActiveBridge(`tools.${property}`);
-		if (!span.toolNameSet.has(property)) throw missingToolError(property, span.toolIdentifiers);
-		let fn = span.callers.get(property);
-		if (!fn) {
-			fn = async (args = {}) => {
-				if (span.settled) {
-					throw new Error("Node REPL cell has already finished; tool calls cannot run outside an active cell");
-				}
-				return invokeHost(span, { kind: "tool", name: property, args: args ?? {} });
-			};
-			span.callers.set(property, fn);
-		}
-		return fn;
-	},
-	has(_target, property) {
-		if (typeof property !== "string") return false;
-		const span = scope.getStore();
-		return Boolean(span && !span.settled && span.toolNameSet.has(property));
-	},
-	ownKeys() {
-		const span = scope.getStore();
-		return span && !span.settled ? [...span.toolIdentifiers] : [];
-	},
-	getOwnPropertyDescriptor(_target, property) {
-		if (typeof property !== "string") return undefined;
-		const span = scope.getStore();
-		if (!span || span.settled || !span.toolNameSet.has(property)) return undefined;
-		return { enumerable: true, configurable: true, value: toolsProxy[property] };
-	},
-});
-
-Object.defineProperties(replServer.context, {
-	tools: { value: toolsProxy, enumerable: true, configurable: true },
-	ALL_TOOLS: { get: () => scope.getStore()?.allTools ?? EMPTY_FROZEN_TOOLS, enumerable: true, configurable: true },
-	searchTools: {
-		value: (query, opts) => invokeHost(requireActiveBridge("searchTools()"), { kind: "searchTools", query, options: opts }),
-		enumerable: true,
-		configurable: true,
-	},
-	describeTool: {
-		value: (name) => invokeHost(requireActiveBridge("describeTool()"), { kind: "describeTool", name }),
-		enumerable: true,
-		configurable: true,
-	},
-	describeNamespace: {
-		value: (name) => invokeHost(requireActiveBridge("describeNamespace()"), { kind: "describeNamespace", name }),
-		enumerable: true,
-		configurable: true,
-	},
+defineToolGlobals(replServer.context, {
+	getSpan: () => scope.getStore(),
+	requireActiveBridge,
+	invokeHost,
 });
 
 // Node <=25.8 routes REPL runtime errors through _domain; Node 25.9+ uses options.handleError above.
@@ -669,7 +595,7 @@ process.on("uncaughtException", onRuntimeError);
 process.on("unhandledRejection", onRuntimeError);
 process.on("disconnect", () => process.exit(0));
 
-function handleExecute({ cellId, code, hasBridge, catalog }) {
+function handleExecute({ cellId, code, hasBridge, catalog, pendingNamespaces }) {
 	if (catalog) {
 		const toolIdentifiers = catalog.toolIdentifiers ?? [];
 		const rawToolNames = catalog.rawToolNames ?? [];
@@ -678,19 +604,26 @@ function handleExecute({ cellId, code, hasBridge, catalog }) {
 		);
 		cachedCatalog = {
 			toolIdentifiers,
+			toolSegments: toolIdentifiers.map(segmentsOf),
 			toolNameSet: new Set([...toolIdentifiers, ...rawToolNames]),
 			allTools: frozenTools,
 		};
 	}
 	const activeCatalog = hasBridge
 		? cachedCatalog
-		: { toolIdentifiers: [], toolNameSet: new Set(), allTools: EMPTY_FROZEN_TOOLS };
+		: { toolIdentifiers: [], toolSegments: [], toolNameSet: new Set(), allTools: EMPTY_FROZEN_TOOLS };
+	const activePending = hasBridge
+		? (Array.isArray(pendingNamespaces) ? pendingNamespaces : []).map((name) => ({ name, segments: segmentsOf(name) }))
+		: [];
 	const span = {
 		cellId,
 		hasBridge: Boolean(hasBridge),
 		toolIdentifiers: activeCatalog.toolIdentifiers,
+		toolSegments: activeCatalog.toolSegments ?? activeCatalog.toolIdentifiers.map(segmentsOf),
 		toolNameSet: activeCatalog.toolNameSet,
 		allTools: activeCatalog.allTools,
+		pendingNamespaces: activePending,
+		namespaceCache: new Map(),
 		callers: new Map(),
 		pendingHostCalls: new Map(),
 		pendingTextParts: [],
