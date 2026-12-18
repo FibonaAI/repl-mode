@@ -426,12 +426,6 @@ export class BunReplRuntime {
       let value;
       if (msg.kind === "tool") {
         value = await bridge.callTool(msg.name ?? "", msg.args);
-      } else if (msg.kind === "searchTools") {
-        value = await bridge.searchTools(msg.query ?? "", msg.options);
-      } else if (msg.kind === "describeTool") {
-        value = await bridge.describeTool(msg.name ?? "");
-      } else if (msg.kind === "describeNamespace") {
-        value = await bridge.describeNamespace(msg.name ?? "");
       } else {
         throw new Error(`Unknown host_call kind: ${String(msg.kind)}`);
       }
@@ -655,14 +649,14 @@ export class BunReplRuntime {
       let catalogPayload;
       if (bridge) {
         const nextIdentifiers = bridge.toolIdentifiers ?? [];
-        const nextAllTools = bridge.allToolsList ?? [];
+        const nextEntries = bridge.childEntries ?? [];
         const unchanged =
           this.syncedCatalog &&
           this.syncedCatalog.toolIdentifiers === nextIdentifiers &&
-          this.syncedCatalog.allTools === nextAllTools;
+          this.syncedCatalog.entries === nextEntries;
         if (!unchanged) {
-          this.syncedCatalog = { toolIdentifiers: nextIdentifiers, allTools: nextAllTools };
-          catalogPayload = { toolIdentifiers: nextIdentifiers, allTools: nextAllTools };
+          this.syncedCatalog = { toolIdentifiers: nextIdentifiers, entries: nextEntries };
+          catalogPayload = { toolIdentifiers: nextIdentifiers, entries: nextEntries };
         }
       }
 

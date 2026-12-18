@@ -11,7 +11,7 @@
   - `on`：保留直接工具，并加上 `codemode`。
   - `only`：隐藏直接工具，在 `codemode` 里通过 `tools.*` 调用。
   - `pure`（默认）：类似 `only`，但去掉 OpenCode 内置的文件和 shell 工具（`read`、`edit`、`patch`、`write`、`shell`、`grep`、`glob`），直接用 Bun 和 Node.js API。
-- **图片、MCP 和插件工具**：`image()`、MCP、web、skill、subagent 及其他插件工具都能在 `codemode` 里使用。
+- **图片、MCP 和插件工具**：`image()`、MCP、web、skill、subagent 及其他插件工具都能在 `codemode` 里使用，支持 `tools.<name>(args)` 与点号命名空间 `tools.<namespace>.<name>(args)`，超预算命名空间会自动列出并遵守 OpenCode 权限规则。
 - **可选的 `$REPL_ENV`**：默认关闭；开启后 REPL 可以安装包，而不改动项目依赖。
 
 ## 安装
@@ -40,7 +40,7 @@ opencode plugin add opencode-repl-mode
 |---|---|---|
 | `mode` | `"pure"` | 工具暴露方式：`on`、`only` 或 `pure`。 |
 | `toolProtocol` | `"json"` | `codemode` 调用格式：`json` 或 `freeform`。 |
-| `inlineBudget` | `3000` | 内联工具说明的 token 预算。 |
+| `inlineBudget` | `0` | `# Code Mode` 中额外内联未固定 codemode 工具的估算 token 预算（隐藏直出工具与固定工具始终完整内联，其余工具通过 `search(...)` 按需查找）。 |
 | `defaultTimeout` | `300` | 每个 cell 的超时秒数。 |
 | `maxMemoryMiB` | `512` | REPL 内存上限（MiB），超过后重置 REPL。 |
 | `allowPackageInstall` | `false` | 是否允许在 `$REPL_ENV` 里安装包。 |

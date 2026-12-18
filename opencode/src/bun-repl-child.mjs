@@ -10,6 +10,7 @@ import repl from "node:repl";
 import { PassThrough } from "node:stream";
 import { formatWithOptions, inspect } from "node:util";
 import { Script } from "node:vm";
+import { buildCatalogState, defineToolGlobals } from "./tools-proxy.mjs";
 
 const MAX_OUTPUT_CHARS = 16 * 1024 * 1024;
 const MAX_OUTPUT_ITEMS = 100_000;
@@ -37,8 +38,6 @@ const isBareSpecifier = (specifier) =>
   !specifier.startsWith("/") &&
   !specifier.startsWith("#") &&
   !/^[a-zA-Z][a-zA-Z\d+.-]*:/.test(specifier);
-
-const comparableName = (name) => name.toLowerCase().replace(/[^a-z0-9]/g, "");
 
 function detectImageMimeType(buf) {
   if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return "image/jpeg";
@@ -191,29 +190,6 @@ function formatReplError(error) {
   }
 }
 
-function missingToolError(property, toolIdentifiers) {
-  const wanted = comparableName(property);
-  const exact = toolIdentifiers.filter((name) => comparableName(name) === wanted);
-  const close =
-    exact.length > 0
-      ? exact
-      : toolIdentifiers.filter(
-          (name) =>
-            wanted.length > 0 &&
-            (comparableName(name).includes(wanted) || wanted.includes(comparableName(name))),
-        );
-  let message = `tools.${property} does not exist.`;
-  if (close.length > 0) {
-    message += ` Did you mean ${close.slice(0, 5).map((name) => `tools.${name}`).join(", ")}?`;
-  } else if (toolIdentifiers.length === 0) {
-    message += " No external or MCP tools are currently available in this session.";
-  } else if (toolIdentifiers.length <= 20) {
-    message += ` Available: ${toolIdentifiers.join(", ")}.`;
-  }
-  message += ` ALL_TOOLS lists every callable tool; await searchTools(query) finds tools by topic.`;
-  return new TypeError(message);
-}
-
 function sendIpc(message) {
   if (!process.connected || typeof process.send !== "function") return false;
   try {
@@ -338,12 +314,7 @@ if (Array.isArray(replServer.context.module?.paths)) {
 const evalFn = replServer.eval.bind(replServer);
 let activeSpan;
 let nextHostCallId = 1;
-const EMPTY_FROZEN_TOOLS = Object.freeze([]);
-let cachedCatalog = {
-  toolIdentifiers: [],
-  toolNameSet: new Set(),
-  allTools: EMPTY_FROZEN_TOOLS,
-};
+let cachedCatalog = buildCatalogState([], []);
 
 function flushPendingText(span) {
   if (!span) return;
@@ -506,76 +477,15 @@ function invokeHost(span, payload) {
     sendIpcWithJsonFallback(wirePayload, () => ({
       ...wirePayload,
       ...(payload.args !== undefined ? { args: jsonClone(payload.args) } : {}),
-      ...(payload.options !== undefined ? { options: jsonClone(payload.options) } : {}),
     }));
   });
 }
 
-function createToolsProxy() {
-  return new Proxy(Object.create(null), {
-    get(_target, prop) {
-      if (prop === "then" || typeof prop === "symbol") return undefined;
-      const span = scope.getStore() ?? activeSpan;
-      const toolIdentifiers = span?.toolIdentifiers ?? cachedCatalog.toolIdentifiers;
-      const toolNameSet = span?.toolNameSet ?? cachedCatalog.toolNameSet;
-      if (!toolNameSet.has(prop)) {
-        return () => Promise.reject(missingToolError(prop, toolIdentifiers));
-      }
-      return (args) => {
-        try {
-          const active = requireActiveBridge(`tools.${prop}`);
-          return invokeHost(active, { kind: "tool", name: prop, args });
-        } catch (err) {
-          return Promise.reject(err);
-        }
-      };
-    },
-    has(_target, prop) {
-      const span = scope.getStore() ?? activeSpan;
-      const toolNameSet = span?.toolNameSet ?? cachedCatalog.toolNameSet;
-      return typeof prop === "string" && toolNameSet.has(prop);
-    },
-    ownKeys() {
-      const span = scope.getStore() ?? activeSpan;
-      return [...(span?.toolIdentifiers ?? cachedCatalog.toolIdentifiers)];
-    },
-    getOwnPropertyDescriptor(_target, prop) {
-      const span = scope.getStore() ?? activeSpan;
-      const toolNameSet = span?.toolNameSet ?? cachedCatalog.toolNameSet;
-      if (typeof prop === "string" && toolNameSet.has(prop)) {
-        return { configurable: true, enumerable: true, writable: false };
-      }
-      return undefined;
-    },
-  });
-}
-
-replServer.context.tools = createToolsProxy();
-replServer.context.ALL_TOOLS = EMPTY_FROZEN_TOOLS;
-replServer.context.searchTools = (query, options) => {
-  try {
-    const span = requireActiveBridge("searchTools");
-    return invokeHost(span, { kind: "searchTools", query, options });
-  } catch (err) {
-    return Promise.reject(err);
-  }
-};
-replServer.context.describeTool = (name) => {
-  try {
-    const span = requireActiveBridge("describeTool");
-    return invokeHost(span, { kind: "describeTool", name });
-  } catch (err) {
-    return Promise.reject(err);
-  }
-};
-replServer.context.describeNamespace = (name) => {
-  try {
-    const span = requireActiveBridge("describeNamespace");
-    return invokeHost(span, { kind: "describeNamespace", name });
-  } catch (err) {
-    return Promise.reject(err);
-  }
-};
+defineToolGlobals(replServer.context, {
+  getCatalog: () => (scope.getStore() ?? activeSpan)?.catalog ?? cachedCatalog,
+  requireActiveBridge,
+  invokeHost,
+});
 
 function settlePendingHostCalls(span, reason) {
   for (const { reject } of span.pendingHostCalls.values()) {
@@ -584,33 +494,19 @@ function settlePendingHostCalls(span, reason) {
   span.pendingHostCalls.clear();
 }
 
-function updateCachedCatalog(toolIdentifiers, allTools) {
-  const identifiers = Array.isArray(toolIdentifiers) ? toolIdentifiers : [];
-  const frozenAllTools = Object.freeze(
-    (Array.isArray(allTools) ? allTools : []).map((entry) => Object.freeze({ ...entry })),
-  );
-  const toolNameSet = new Set(identifiers);
-  for (const entry of frozenAllTools) {
-    if (typeof entry.id === "string" && entry.id) toolNameSet.add(entry.id);
-  }
-  cachedCatalog = {
-    toolIdentifiers: identifiers,
-    toolNameSet,
-    allTools: frozenAllTools,
-  };
-  replServer.context.ALL_TOOLS = cachedCatalog.allTools;
+function updateCachedCatalog(toolIdentifiers, entries) {
+  cachedCatalog = buildCatalogState(toolIdentifiers, entries);
 }
 
 async function runCell(message) {
   const { cellId, code, filename, hasBridge } = message;
   if (message.catalog) {
-    updateCachedCatalog(message.catalog.toolIdentifiers, message.catalog.allTools);
+    updateCachedCatalog(message.catalog.toolIdentifiers, message.catalog.entries);
   }
   const span = {
     cellId,
     hasBridge: Boolean(hasBridge),
-    toolIdentifiers: cachedCatalog.toolIdentifiers,
-    toolNameSet: cachedCatalog.toolNameSet,
+    catalog: cachedCatalog,
     settled: false,
     outputChars: 0,
     outputItems: 0,
@@ -625,7 +521,6 @@ async function runCell(message) {
   };
 
   activeSpan = span;
-  replServer.context.ALL_TOOLS = cachedCatalog.allTools;
 
   try {
     await scope.run(

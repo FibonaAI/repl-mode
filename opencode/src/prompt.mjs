@@ -11,8 +11,8 @@ export const REPL_TOOL_INTRO_BASE = [
 ];
 
 const TOOL_BRIDGE_LINES = [
-  "- Tools: `await tools.<name>({ ...args })` resolves to the tool's output and rejects on failure; calls still running when the cell ends are cancelled.",
-  "- Discovery: `ALL_TOOLS`, `await searchTools(query, { limit?, namespace? })`, `await describeTool(name)`, and `await describeNamespace(name)` inspect unlisted tools (such as MCP tools).",
+  "- Tools: `await tools.<name>({ ...args })` (or `await tools.<namespace>.<name>({ ...args })` for namespaced tools) resolves to the tool's structured output and rejects on failure; calls still running when the cell ends are cancelled.",
+  "- Discovery: `search(query | { query?, namespace?, limit?, offset? })` finds unlisted tools and returns their exact `path`, `description`, and `signature`.",
 ];
 
 export const REPL_GUIDELINES_BASE = [
