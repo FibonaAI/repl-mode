@@ -137,6 +137,13 @@ test("Bun REPL deduplicates subprocess output and distinguishes text from binary
     assert.doesNotMatch(text, /output:\s*\[/);
     assert.equal(text.split("first\nsecond").length, 2);
     assert.match(text, /stderr:\nproblem/);
+
+    const colored = await runtime.execute(
+      String.raw`require("node:child_process").execSync("printf '\\033[31mfailed check\\033[0m'; exit 1", ${options})`,
+    );
+    assert.equal(colored.isError, true);
+    assert.match(colored.content, /stdout:\nfailed check/);
+    assert.doesNotMatch(colored.content, /\x1b/);
   }
 
   const asyncFail = await runtime.execute(
@@ -155,6 +162,15 @@ test("Bun REPL deduplicates subprocess output and distinguishes text from binary
   const binary = await runtime.execute(String.raw`require("node:child_process").execSync("printf '\\001\\002'; exit 1")`);
   assert.match(binary.content, /stdout:.*2 bytes/);
   assert.doesNotMatch(binary.content, /\uFFFD/);
+
+  const inherited = await runtime.execute(`
+    class ProcessFailure extends Error {
+      [require("node:util").inspect.custom]() { return "custom process diagnostic"; }
+    }
+    throw Object.assign(new ProcessFailure("failed"), { cmd: "test", killed: false, stdout: "", stderr: "" });
+  `);
+  assert.equal(inherited.isError, true);
+  assert.match(inherited.content, /custom process diagnostic/);
 
   const distinct = await runtime.execute(
     'throw Object.assign(new Error("custom"), { status: 1, pid: 42, signal: null, output: [null, "extra", ""], stdout: "different", stderr: "" })',

@@ -9,7 +9,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import repl from "node:repl";
 import { PassThrough } from "node:stream";
-import { formatWithOptions, inspect, types } from "node:util";
+import { formatWithOptions, inspect, stripVTControlCharacters, types } from "node:util";
 import { Script } from "node:vm";
 import { buildCatalogState, defineToolGlobals } from "./tools-proxy.mjs";
 
@@ -168,16 +168,16 @@ function replError(error, code, filename) {
 }
 
 function formatSubprocessStream(name, value) {
-  if (Buffer.isBuffer(value)) {
-    const text = isUtf8(value) ? value.toString("utf8") : undefined;
-    if (text === undefined || /[\x00-\x08\x0e-\x1f\x7f]/.test(text)) return `${name}: <binary, ${value.length} bytes>`;
-    value = text;
-  }
-  // Keep util.inspect's default string bound even when rendering text verbatim.
+  const isBuffer = Buffer.isBuffer(value);
+  if (isBuffer && !isUtf8(value)) return `${name}: <binary, ${value.length} bytes>`;
+  // Commands can emit ANSI escapes even when our own inspector has colors disabled.
+  const text = stripVTControlCharacters(isBuffer ? value.toString("utf8") : value);
+  if (isBuffer && /[\x00-\x08\x0e-\x1f\x7f]/.test(text)) return `${name}: <binary, ${value.length} bytes>`;
+  // Keep util.inspect's default string bound even when rendering multiline text.
   const limit = 10_000;
-  const omitted = value.length - limit;
-  if (omitted > 0) value = `${value.slice(0, limit)}… [${omitted} more characters]`;
-  return `${name}:\n${value}`;
+  const omitted = text.length - limit;
+  const view = omitted > 0 ? `${text.slice(0, limit)}… [${omitted} more characters]` : text;
+  return `${name}:\n${view}`;
 }
 
 function formatSubprocessError(error) {
@@ -194,7 +194,7 @@ function formatSubprocessError(error) {
   } else if (typeof metadata.cmd?.value !== "string" || typeof metadata.killed?.value !== "boolean") {
     return; // Not a promisified exec/execFile error either.
   }
-  if (metadata.cause || metadata[inspect.custom]) return;
+  if (metadata.cause || inspect.custom in error) return;
   const trace = error.stack;
   if (typeof trace !== "string") return;
   if (metadata.error?.value === error) delete metadata.error; // spawnSync timeout self-reference
