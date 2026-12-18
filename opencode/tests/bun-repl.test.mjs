@@ -120,6 +120,49 @@ test("BunReplRuntime persists state, uses explicit output only, and exposes Bun 
   }
 });
 
+test("Bun REPL deduplicates subprocess output and distinguishes text from binary data", { skip: !BUN_BIN }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "oc-repl-errors-"));
+  const runtime = new BunReplRuntime({ cwd: dir, bunBin: BUN_BIN, outputDir: join(dir, "out") });
+  t.after(async () => {
+    await runtime.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  for (const options of ['{ encoding: "utf8" }', "{}"]) {
+    const result = await runtime.execute(
+      'require("node:child_process").execSync("echo first; echo second; echo problem >&2; exit 7", ' + options + ')',
+    );
+    assert.equal(result.isError, true);
+    const text = result.content;
+    assert.match(text, /status:\s*7/);
+    assert.doesNotMatch(text, /output:\s*\[/);
+    assert.equal(text.split("first\nsecond").length, 2);
+    assert.match(text, /stderr:\nproblem/);
+  }
+
+  const asyncFail = await runtime.execute(
+    'await require("node:util").promisify(require("node:child_process").exec)("echo alpha; echo beta; exit 4")',
+  );
+  assert.equal(asyncFail.isError, true);
+  assert.match(asyncFail.content, /stdout:\nalpha\nbeta/);
+  assert.match(asyncFail.content, /code:\s*4/);
+
+  const large = await runtime.execute(
+    'require("node:child_process").execSync("printf %12000s x; exit 2", { encoding: "utf8" })',
+  );
+  assert.match(large.content, /2000 more characters/);
+  assert.ok(large.content.length < 12000);
+
+  const binary = await runtime.execute(String.raw`require("node:child_process").execSync("printf '\\001\\002'; exit 1")`);
+  assert.match(binary.content, /stdout:.*2 bytes/);
+  assert.doesNotMatch(binary.content, /\uFFFD/);
+
+  const distinct = await runtime.execute(
+    'throw Object.assign(new Error("custom"), { status: 1, pid: 42, signal: null, output: [null, "extra", ""], stdout: "different", stderr: "" })',
+  );
+  assert.match(distinct.content, /extra/);
+  assert.match(distinct.content, /different/);
+});
+
 test("BunReplRuntime enforces busy guard, timeout reset, and output spillover", { skip: !BUN_BIN }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "oc-repl-guard-"));
   const outDir = join(dir, "out");

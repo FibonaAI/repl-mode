@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { isUtf8 } from "node:buffer";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire, registerHooks } from "node:module";
 import { homedir } from "node:os";
@@ -183,8 +184,56 @@ function replError(error, code, filename) {
 	return actual;
 }
 
+function formatSubprocessStream(name, value) {
+	if (Buffer.isBuffer(value)) {
+		const text = isUtf8(value) ? value.toString("utf8") : undefined;
+		if (text === undefined || /[\x00-\x08\x0e-\x1f\x7f]/.test(text)) return `${name}: <binary, ${value.length} bytes>`;
+		value = text;
+	}
+	// Keep util.inspect's default string bound even when rendering text verbatim.
+	const limit = 10_000;
+	const omitted = value.length - limit;
+	if (omitted > 0) value = `${value.slice(0, limit)}… [${omitted} more characters]`;
+	return `${name}:\n${value}`;
+}
+
+function formatSubprocessError(error) {
+	if (!types.isNativeError(error) || !Object.hasOwn(error, "stdout") || !Object.hasOwn(error, "stderr")) return;
+	// Read stream descriptors rather than invoking getters on a thrown error.
+	const { stdout, stderr, output, message, stack, ...metadata } = Object.getOwnPropertyDescriptors(error);
+	if (![stdout.value, stderr.value].every((value) => typeof value === "string" || Buffer.isBuffer(value))) return;
+	if (output) {
+		// execSync/execFileSync expose [null, stdout, stderr]. Keep any nonstandard output intact.
+		const streams = output.value;
+		if (!metadata.status || !metadata.pid || !Array.isArray(streams) || streams.length !== 3) return;
+		const [input, out, err] = [0, 1, 2].map((i) => Object.getOwnPropertyDescriptor(streams, i)?.value);
+		if (input !== null || out !== stdout.value || err !== stderr.value) return;
+	} else if (typeof metadata.cmd?.value !== "string" || typeof metadata.killed?.value !== "boolean") {
+		return; // Not a promisified exec/execFile error either.
+	}
+	if (metadata.cause || metadata[inspect.custom]) return;
+	const trace = error.stack;
+	if (typeof trace !== "string") return;
+	if (metadata.error?.value === error) delete metadata.error; // spawnSync timeout self-reference
+	if (metadata.signal?.value === null) delete metadata.signal;
+	delete metadata.pid;
+	const details = Object.defineProperties({}, metadata);
+	return [
+		trace,
+		inspect(details, { colors: false, customInspect: false }),
+		formatSubprocessStream("stdout", stdout.value),
+		formatSubprocessStream("stderr", stderr.value),
+	].join("\n");
+}
+
 function formatReplError(error) {
 	if (typeof error === "string") return error;
+	try {
+		const subprocess = formatSubprocessError(error);
+		if (subprocess !== undefined) return subprocess;
+	} catch {
+		/* Fall back to generic inspection for unusual error objects. */
+	}
 	try {
 		return inspect(error, { colors: false });
 	} catch {
