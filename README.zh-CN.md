@@ -24,7 +24,7 @@ pi install npm:pi-repl-mode
 }
 ```
 
-设置项见 [Pi](pi/README.zh-CN.md)
+设置项见 [Pi](pi/README-zh-CN.md)
 
 OpenCode（2.4+）：
 
@@ -32,7 +32,7 @@ OpenCode（2.4+）：
 opencode plugin add opencode-repl-mode
 ```
 
-设置项见 [OpenCode](opencode/README.zh-CN.md)
+设置项见 [OpenCode](opencode/README-zh-CN.md)
 
 > 安全：REPL 里的代码不经过 OpenCode 的权限检查，也没有沙箱。
 

@@ -1,6 +1,6 @@
 # opencode-repl-mode
 
-**English** · [简体中文](https://github.com/FibonaAI/repl-mode/blob/main/opencode/README.zh-CN.md)
+**English** · [简体中文](https://github.com/FibonaAI/repl-mode/blob/main/opencode/README-zh-CN.md)
 
 The OpenCode v2 plugin for [REPL Mode](https://github.com/FibonaAI/repl-mode), replacing built-in stateless Code Mode (`execute`) with a **persistent, process-isolated Bun REPL** (`codemode`). Shares the same prompt and modes as [`pi-repl-mode`](https://github.com/FibonaAI/repl-mode/tree/main/pi). See the [blog post](https://github.com/FibonaAI/repl-mode/blob/main/docs/blog.md) for design and benchmarks.
 

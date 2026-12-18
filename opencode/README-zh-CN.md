@@ -2,7 +2,7 @@
 
 [English](https://github.com/FibonaAI/repl-mode/blob/main/opencode/README.md) · **简体中文**
 
-[REPL Mode](https://github.com/FibonaAI/repl-mode) 的 OpenCode v2 插件，把内置的无状态 Code Mode（`execute`）换成**持久、进程隔离的 Bun REPL**（`codemode`），与 [`pi-repl-mode`](https://github.com/FibonaAI/repl-mode/blob/main/pi/README.zh-CN.md) 共用相同的 prompt 和模式。设计理念与评测见[博客文章](https://github.com/FibonaAI/repl-mode/blob/main/docs/blog.zh-CN.md)。
+[REPL Mode](https://github.com/FibonaAI/repl-mode) 的 OpenCode v2 插件，把内置的无状态 Code Mode（`execute`）换成**持久、进程隔离的 Bun REPL**（`codemode`），与 [`pi-repl-mode`](https://github.com/FibonaAI/repl-mode/blob/main/pi/README-zh-CN.md) 共用相同的 prompt 和模式。设计理念与评测见[博客文章](https://github.com/FibonaAI/repl-mode/blob/main/docs/blog.zh-CN.md)。
 
 ## 功能
 
