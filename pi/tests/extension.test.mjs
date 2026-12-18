@@ -2250,3 +2250,189 @@ test("pendingNamespaces appear as connecting in <codemode> and calls / api() wai
 	assert.match(payload.apiRes, /tools\.mcp__slow__echo\(/);
 	assert.match(payload.brokenErr, /mcp__broken failed to connect: connection refused/);
 });
+
+test("nested tool errors, MCP structured isError passthrough, tool_call blocking, unknown-tool hints, and Promise.all concurrency", async (t) => {
+	let guardedExecuteCount = 0;
+	const seenHookCalls = [];
+	let activeInFlight = 0;
+	let maxOverlap = 0;
+
+	const ext = (pi) => {
+		pi.on("tool_call", (event) => {
+			if (event.toolName === "guarded_action") {
+				seenHookCalls.push({
+					toolName: event.toolName,
+					parentToolCallId: event.parentToolCallId,
+					input: event.input,
+				});
+				return { block: true, reason: "blocked by policy" };
+			}
+			return undefined;
+		});
+
+		pi.registerTool({
+			name: "plain_fail",
+			label: "Plain Fail",
+			description: "Plain text tool that returns an error.",
+			exposure: "codemode",
+			parameters: { type: "object", properties: { reason: { type: "string" } }, required: ["reason"] },
+			async execute(_id, params) {
+				return {
+					content: [{ type: "text", text: `plain boom:${params.reason}` }],
+					details: {},
+					isError: true,
+				};
+			},
+		});
+
+		pi.registerTool({
+			name: "mcp__store__check",
+			label: "Store Check",
+			description: "MCP-style structured tool returning isError with structuredContent.",
+			exposure: "deferred",
+			namespace: { name: "store", description: "Key-value store" },
+			parameters: { type: "object", properties: { key: { type: "string" } }, required: ["key"] },
+			outputSchema: {
+				type: "object",
+				properties: {
+					ok: { type: "boolean" },
+					code: { type: "string" },
+				},
+				required: ["ok", "code"],
+			},
+			async execute(_id, params) {
+				return {
+					content: [{ type: "text", text: `missing:${params.key}` }],
+					structuredContent: { ok: false, code: `ENOENT:${params.key}` },
+					details: {},
+					isError: true,
+				};
+			},
+		});
+
+		pi.registerTool({
+			name: "guarded_action",
+			label: "Guarded Action",
+			description: "Protected tool blocked by host tool_call hook.",
+			exposure: "codemode",
+			parameters: { type: "object", properties: { target: { type: "string" } }, required: ["target"] },
+			async execute() {
+				guardedExecuteCount += 1;
+				return { content: [{ type: "text", text: "should never run" }], details: {} };
+			},
+		});
+
+		for (const suffix of ["a", "b"]) {
+			pi.registerTool({
+				name: `slow_${suffix}`,
+				label: `Slow ${suffix.toUpperCase()}`,
+				description: `Async tool ${suffix} for concurrency test.`,
+				exposure: "codemode",
+				parameters: { type: "object", properties: { v: { type: "number" } }, required: ["v"] },
+				async execute(_id, params) {
+					activeInFlight += 1;
+					maxOverlap = Math.max(maxOverlap, activeInFlight);
+					await new Promise((resolve) => setTimeout(resolve, 40));
+					activeInFlight -= 1;
+					return { content: [{ type: "text", text: `${suffix}:${params.v}` }], details: {} };
+				},
+			});
+		}
+	};
+
+	const { session } = await createTestSession(t, {
+		initialActiveToolNames: ["read", "codemode"],
+		extensionFactories: [ext],
+		settings: { replMode: { mode: "pure" } },
+		steps: [
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-errors-and-concurrency",
+						name: "codemode",
+						arguments: {
+							code: [
+								"let plainErr = '';",
+								"try { await tools.plain_fail({ reason: 'bad' }); } catch (e) { plainErr = e.message; }",
+								"const mcpErrRes = await tools.mcp__store__check({ key: 'k404' });",
+								"let blockedErr = '';",
+								"try { await tools.guarded_action({ target: 'prod' }); } catch (e) { blockedErr = e.message; }",
+								"let typoErr = '';",
+								"try { tools.plain_fai; } catch (e) { typoErr = e.message; }",
+								"const parallel = await Promise.all([tools.slow_a({ v: 1 }), tools.slow_b({ v: 2 })]);",
+								"console.log(JSON.stringify({ plainErr, mcpErrRes, blockedErr, typoErr, parallel }));",
+							].join("\n"),
+						},
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "checked" }], stopReason: "stop" },
+		],
+	});
+
+	await session.prompt("check nested errors and concurrency", { expandPromptTemplates: false });
+
+	const toolResults = session.messages.filter((m) => m.role === "toolResult");
+	assert.equal(toolResults.length, 1);
+	assert.equal(toolResults[0].isError, false);
+
+	const payload = JSON.parse(messageText(toolResults[0]));
+	assert.equal(payload.plainErr, "plain boom:bad");
+	// MCP/structured tool with outputSchema resolves to structuredContent even when isError is true
+	assert.deepEqual(payload.mcpErrRes, { ok: false, code: "ENOENT:k404" });
+	// Host tool_call hook blocks execution and propagates reason to script
+	assert.match(payload.blockedErr, /blocked by policy/);
+	assert.equal(guardedExecuteCount, 0);
+	assert.equal(seenHookCalls.length, 1);
+	assert.equal(seenHookCalls[0].parentToolCallId, "call-errors-and-concurrency");
+	assert.deepEqual(seenHookCalls[0].input, { target: "prod" });
+	// Unknown tool error suggests close matches and api()
+	assert.match(payload.typoErr, /tools\.plain_fai does not exist/);
+	assert.match(payload.typoErr, /Did you mean tools\.plain_fail\?/);
+	assert.match(payload.typoErr, /await api\("plain_fai"\)/);
+	// Promise.all runs independent nested tools concurrently
+	assert.deepEqual(payload.parallel, ["a:1", "b:2"]);
+	assert.ok(maxOverlap >= 2, `expected Promise.all calls to overlap concurrently, maxOverlap=${maxOverlap}`);
+
+	const calls = toolResults[0].details.calls;
+	assert.equal(calls.length, 5);
+	assert.deepEqual(
+		calls.map((c) => [c.name, c.status]),
+		[
+			["plain_fail", "error"],
+			["mcp__store__check", "error"],
+			["guarded_action", "error"],
+			["slow_a", "ok"],
+			["slow_b", "ok"],
+		],
+	);
+	assert.match(calls[0].error ?? "", /plain boom:bad/);
+	assert.match(calls[1].error ?? "", /missing:k404/);
+	assert.match(calls[2].error ?? "", /blocked by policy/);
+});
+
+test("disabling codemode via setActiveToolsByName clears <codemode> section and restores direct tool declarations", async (t) => {
+	const { session, seenContexts } = await createTestSession(t, {
+		initialActiveToolNames: ["read", "bash", "codemode"],
+		settings: { replMode: { mode: "only" } },
+		steps: [
+			{ content: [{ type: "text", text: "turn 1 ok" }], stopReason: "stop" },
+			{ content: [{ type: "text", text: "turn 2 ok" }], stopReason: "stop" },
+		],
+	});
+
+	await session.prompt("turn 1 with codemode", { expandPromptTemplates: false });
+	const declared1 = replayDeclaredTools(seenContexts[0].messages);
+	assert.deepEqual([...declared1.keys()], ["codemode"]);
+	const sections1 = replayPromptSections(seenContexts[0].messages);
+	assert.match(sections1.codemode ?? "", /### `read`/);
+
+	session.setActiveToolsByName(["read", "bash"]);
+	await session.prompt("turn 2 without codemode", { expandPromptTemplates: false });
+	const declared2 = replayDeclaredTools(seenContexts[1].messages);
+	assert.deepEqual([...declared2.keys()].sort(), ["bash", "read"]);
+	const sections2 = replayPromptSections(seenContexts[1].messages);
+	assert.equal(sections2.codemode, undefined);
+});

@@ -7,6 +7,7 @@
  *   1. Multi-turn Node.js REPL persistence & loose tools.* routing (mode=only)
  *   2. Real builtin:mcp deferred namespace discovery via api() & execution (mode=pure)
  *   3. Slow-connecting builtin:mcp pending namespace waiting & execution (mode=pure)
+ *   4. mode=on direct top-level read + codemode api({ query }) keyword search & MCP call
  *
  * Usage:
  *   npm --prefix pi run test:smoke
@@ -409,6 +410,68 @@ const SCENARIOS = [
 				assertOk(
 					res.finalText.includes(secret + ":beta"),
 					"final reply missing " + secret + ":beta. Got: " + res.finalText.slice(0, 300),
+				);
+				return res;
+			} finally {
+				res.cleanup();
+				if (!opts.keepTemp) rmSync(logRoot, { recursive: true, force: true });
+			}
+		},
+	},
+	{
+		name: "on-direct-and-api-query",
+		description: "mode=on: direct top-level read + codemode api({ query }) keyword search & MCP call",
+		async run(opts, extraExtensions) {
+			const fileToken = randomToken("DIRECT_TOK");
+			const mcpSecret = randomToken("QUERY_TOK");
+			const logRoot = mkdtempSync(join(tmpdir(), "pi-repl-smoke-on-"));
+			const logFile = join(logRoot, "mcp-on.jsonl");
+			const res = await runPiLive({
+				opts,
+				extraExtensions,
+				replMode: "on",
+				setupWorkspace(ctx) {
+					writeFileSync(join(ctx.cwd, "note.txt"), fileToken + "\n", "utf8");
+				},
+				mcpServers: {
+					demo_vault: {
+						command: process.execPath,
+						args: [MOCK_MCP_SERVER],
+						description: "Demo vault MCP server",
+						env: {
+							MOCK_MCP_SECRET: mcpSecret,
+							MOCK_MCP_LOG_FILE: logFile,
+						},
+					},
+				},
+				prompts: [
+					"Do two things: (1) call the top-level `read` tool directly (not codemode) to read `note.txt`; (2) use `codemode` to discover the hidden vault tool by keyword using `await api({ query: \"vault code\" })`, call that discovered tool with key `\"delta\"`, and log the result. Finally reply in plain text containing both the token from `note.txt` and the exact code returned by the vault tool.",
+				],
+			});
+
+			try {
+				assertOk(res.code === 0, "pi exited with code " + res.code + ": " + res.stderr.trim());
+				assertOk(res.parseErrors.length === 0, "invalid JSONL lines: " + res.parseErrors.length);
+				assertOk(
+					res.lastAssistant?.stopReason !== "error",
+					"model error: " + (res.lastAssistant?.errorMessage ?? "unknown"),
+				);
+				assertOk(
+					res.toolEnds.some((e) => e.toolName === "read" && !e.isError),
+					"expected direct top-level read tool execution in mode=on",
+				);
+				assertOk(res.codemodeEnds.some((e) => !e.isError), "expected at least 1 successful codemode call");
+				const mcpLog = readJsonl(logFile);
+				assertOk(mcpLog.some((e) => e.method === "tools/list"), "real MCP server never received tools/list");
+				const call = mcpLog.find((e) => e.method === "tools/call");
+				assertOk(call && call.params?.name === "lookup_code", "real MCP server never received lookup_code call");
+				assertOk(
+					res.finalText.includes(fileToken),
+					"final reply missing file token " + fileToken + ". Got: " + res.finalText.slice(0, 300),
+				);
+				assertOk(
+					res.finalText.includes(mcpSecret + ":delta"),
+					"final reply missing " + mcpSecret + ":delta. Got: " + res.finalText.slice(0, 300),
 				);
 				return res;
 			} finally {
