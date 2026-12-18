@@ -961,6 +961,24 @@ test("tools-proxy preserves loose aliases for punctuation tool IDs and callable 
           return { output: "STATUS:" + args.id };
         },
       },
+      {
+        id: "fooBar",
+        name: "fooBar",
+        description: "CamelCase tool.",
+        input: { type: "object", properties: {} },
+        async execute() {
+          return { output: "CAMEL" };
+        },
+      },
+      {
+        id: "foo_bar",
+        name: "foo_bar",
+        description: "Snake_case tool.",
+        input: { type: "object", properties: {} },
+        async execute() {
+          return { output: "SNAKE" };
+        },
+      },
     ],
     { mode: "only" },
   );
@@ -980,8 +998,12 @@ test("tools-proxy preserves loose aliases for punctuation tool IDs and callable 
       const rLooseNs = await tools.Read.lookupCode({ key: "k2" });
       const dFlat = await tools.ops.deploy({ env: "prod" });
       const dNested = await tools.ops.deploy.status({ id: "42" });
+      const exactCamel = await tools.fooBar({});
+      const exactSnake = await tools.foo_bar({});
+      let ambiguousErr = "";
+      try { await tools.FooBar({}); } catch (e) { ambiguousErr = e.message; }
       const discovered = search({ namespace: "read" }).items.map((i) => i.path);
-      console.log(JSON.stringify({ a, b, c, rFlat, rNs, rLooseFlat, rLooseNs, dFlat, dNested, discovered }));
+      console.log(JSON.stringify({ a, b, c, rFlat, rNs, rLooseFlat, rLooseNs, dFlat, dNested, exactCamel, exactSnake, ambiguousErr, discovered }));
       `,
       { toolBridge: bridge },
     );
@@ -996,6 +1018,9 @@ test("tools-proxy preserves loose aliases for punctuation tool IDs and callable 
     assert.equal(parsed.rLooseNs, "NS_READ:k2");
     assert.equal(parsed.dFlat, "DEPLOY:prod");
     assert.equal(parsed.dNested, "STATUS:42");
+    assert.equal(parsed.exactCamel, "CAMEL");
+    assert.equal(parsed.exactSnake, "SNAKE");
+    assert.match(parsed.ambiguousErr, /does not exist/, "ambiguous loose alias tools.FooBar() must be rejected");
     assert.ok(parsed.discovered.includes("tools.read.lookup_code"));
   } finally {
     await runtime.close();

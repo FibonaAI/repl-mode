@@ -241,8 +241,9 @@ function createNamespaceNode(nsPath) {
 }
 
 function mergeBinding(existing, incoming) {
-  if (!existing) return incoming;
-  if (existing === null) return null;
+  if (existing === null || incoming === null) return null;
+  if (existing === undefined) return incoming;
+  if (incoming === undefined) return existing;
   const exTool = existing.kind === "tool" || existing.kind === "hybrid" ? existing.callName : undefined;
   const inTool = incoming.kind === "tool" || incoming.kind === "hybrid" ? incoming.callName : undefined;
   const exNode = existing.kind === "ns" || existing.kind === "hybrid" ? existing.node : undefined;
@@ -462,6 +463,7 @@ function resolveRootMember(state, prop) {
   const key = comparableName(prop);
   const looseTool = state.looseTools.get(key);
   const looseNs = state.root.loose.get(key);
+  if (looseTool === null || looseNs === null) return undefined;
   if (looseTool && looseNs) {
     const merged = mergeBinding(looseTool, looseNs);
     if (merged) return merged;
