@@ -16,7 +16,8 @@ export interface CodemodeDescriptionOptions {
 export const REPL_TOOL_INTRO_BASE: readonly string[] = [
 	"Execute standard JavaScript in a persistent Node.js REPL (isolated child process).",
 	"- Runtime: standard Node.js APIs, top-level `await`, `await import(...)`, and `require(...)` work; top-level `return` does not; the REPL's own Node.js runtime (`process.execPath`) is isolated from the workspace, while subprocesses use the workspace environment.",
-	"- State: top-level bindings and imports persist across calls (you are notified on reset; a cell timeout interrupts only the current cell and keeps state when possible); use `var` or `function` for bindings you may redefine (top-level `const`/`let` throw `SyntaxError` on redeclaration).",
+	"- State: all cells share one top-level scope. Variables, functions, and imports persist until reset. You are notified on reset; a timeout interrupts the current cell and preserves state when possible.",
+	"- Bindings: use `var` for reusable top-level variables, including module imports, and `function` for helpers. Repeating a top-level `const` or `let` declaration throws `SyntaxError`. A later `var` cannot replace that binding.",
 	"- Output: only explicit output (`console.log`, stdout/stderr, `image(input)`) enters context.",
 	'- Images: `image(input)` attaches an image (file path, `Buffer`/`Uint8Array`, `data:` URL, or `{ type: "image", data, mimeType }`) to the output.',
 ];
