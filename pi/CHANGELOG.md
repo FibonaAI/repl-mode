@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.2.0] - 2026-12-18
+
+### Added
+
+- Pi 1.10 `<codemode>` system prompt section support (`event.systemPromptOptions.sections.codemode`), surfacing deferred and pending tool namespaces without leaking deferred tool schemas and allowing `builtin:mcp` to deduplicate `<mcp_servers>` (#3, #6).
+- `api()` discovery helper, loose case/punctuation and `__` dot-namespace `tools.*` routing (e.g. `tools.mcp.<server>.<tool>`), and on-demand waiting for slow-connecting `pendingNamespaces` (#6).
+- Real `pi` CLI + stdio MCP E2E tests and an opt-in live API smoke runner (`npm run test:smoke`) (#6).
+
+### Changed
+
+- Aligned `replMode.inlineBudget` default to `0` (matching Pi 1.10); active `direct` tools hidden in `only`/`pure` modes remain force-inlined in `<codemode>` (#6).
+- Documented disabling Pi's built-in `codemode` (`-builtin:codemode`) to silence the startup conflict warning (#5).
+
+### Fixed
+
+- Reported Node 25.9+/26 REPL runtime errors immediately via `repl` `options.handleError` instead of hanging until cell timeout (#2).
+- Formatted uncaught REPL errors with `util.inspect` so subprocess `stdout`/`stderr`, exit status, error causes, and thrown objects are preserved (#4).
+
 ## [0.1.0] - 2026-12-17
 
 ### Added
