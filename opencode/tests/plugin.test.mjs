@@ -304,6 +304,7 @@ test("opencode-repl-mode (mode=only): collapses all tools into codemode, leaves 
     const codemodeTool = firstReq.tools.find((t) => t.name === "codemode");
     const params = codemodeTool?.parameters ?? codemodeTool?.function?.parameters;
     assert.deepEqual(params.required, ["code"]);
+    assert.equal(params.$comment, undefined, "Internal catalog tag must be stripped before sending schema to model");
     assert.equal(params.properties.code.type, "string");
     assert.match(params.properties.code.description, /persistent Bun REPL/);
     assert.equal(params.properties.timeout.type, "number");

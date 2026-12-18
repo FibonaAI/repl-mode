@@ -361,6 +361,7 @@ test("opencode-repl-mode isolates tool catalogs per tool.transform and handles c
   const dir = mkdtempSync(join(tmpdir(), "bun-repl-transform-"));
   const plugin = createReplModePlugin({ mode: "only", bunBin: BUN_BIN, outputDir: join(dir, "out") });
   let transformCallback;
+  let contextHook;
   const cleanup = await plugin.setup({
     location: { directory: dir },
     options: {},
@@ -370,7 +371,9 @@ test("opencode-repl-mode isolates tool catalogs per tool.transform and handles c
       },
     },
     session: {
-      async hook() {},
+      async hook(name, fn) {
+        if (name === "context") contextHook = fn;
+      },
     },
   });
 
@@ -427,6 +430,49 @@ test("opencode-repl-mode isolates tool catalogs per tool.transform and handles c
     assert.equal(primary.remaining.length, 0);
     assert.equal(subagent.remaining.length, 0);
     assert.ok(primary.codemode && subagent.codemode);
+
+    // Invoking the context hook for primary AFTER subagent transform must render primary's catalog
+    // and strip any internal catalog tag from the wire input schema.
+    const primaryCtxInput = {
+      sessionID: "ses_primary",
+      tools: {
+        codemode: {
+          description: primary.codemode.description,
+          input: JSON.parse(JSON.stringify(primary.codemode.input)),
+        },
+      },
+      system: [
+        {
+          type: "text",
+          text: "# Code Mode\n\nplaceholder",
+          metadata: { experimental: { instructions: [{ key: "core/codemode", text: "# Code Mode\n\nplaceholder" }] } },
+        },
+      ],
+    };
+    contextHook(primaryCtxInput);
+    assert.ok(primaryCtxInput.system[0].text.includes("tools.beta_only"), "primary context must render primary's beta_only tool");
+    assert.equal(primaryCtxInput.tools.codemode.input.$comment, undefined, "internal catalog tag must be stripped");
+
+    const subCtxInput = {
+      sessionID: "ses_sub",
+      tools: {
+        codemode: {
+          description: subagent.codemode.description,
+          input: JSON.parse(JSON.stringify(subagent.codemode.input)),
+        },
+      },
+      system: [
+        {
+          type: "text",
+          text: "# Code Mode\n\nplaceholder",
+          metadata: { experimental: { instructions: [{ key: "core/codemode", text: "# Code Mode\n\nplaceholder" }] } },
+        },
+      ],
+    };
+    contextHook(subCtxInput);
+    assert.ok(!subCtxInput.system[0].text.includes("tools.beta_only"), "subagent context must not receive primary's beta_only tool");
+    assert.ok(subCtxInput.system[0].text.includes("tools.foo_bar"), "subagent context must render subagent's foo_bar tool");
+    assert.equal(subCtxInput.tools.codemode.input.$comment, undefined);
 
     // Calling primary's codemode AFTER subagent transform still sees primary's full catalog
     const rPrimary = await primary.codemode.execute(
@@ -820,4 +866,139 @@ test("renderCodeModeSection honors inlineBudget > 0 for unpinned codemode tools 
   assert.match(budgetedSection, /- acme \(more: search\)/);
   assert.match(budgetedSection, /  - tools\.acme\.lookup\(\{/);
   assert.doesNotMatch(budgetedSection, /tools\.acme\.huge\(/);
+});
+
+test("createReplToolBridge does not execute tool if cell is aborted while awaiting permissionAssert", async () => {
+  let executed = 0;
+  const catalog = buildReplToolCatalogSync(
+    [
+      {
+        id: "side_effect_plugin",
+        name: "side_effect_plugin",
+        description: "Performs a write.",
+        input: { type: "object", properties: {} },
+        async execute() {
+          executed += 1;
+          return { output: "WROTE" };
+        },
+      },
+    ],
+    { mode: "only" },
+  );
+
+  let releasePermission;
+  const permissionGate = new Promise((resolve) => {
+    releasePermission = resolve;
+  });
+
+  const controller = new AbortController();
+  const bridge = createReplToolBridge(
+    catalog,
+    { sessionID: "ses_abort" },
+    {
+      signal: controller.signal,
+      permissionAssert: () => permissionGate,
+    },
+  );
+
+  const pendingCall = bridge.callTool("side_effect_plugin", {});
+  // Abort the cell while permissionAssert is still pending, then resolve permissionAssert.
+  controller.abort();
+  releasePermission();
+
+  await assert.rejects(pendingCall, /cancelled because the REPL cell ended/);
+  assert.equal(executed, 0, "tool.execute must not run after abort during permission wait");
+});
+
+test("tools-proxy preserves loose aliases for punctuation tool IDs and callable hybrid paths when a tool shadows a namespace", { skip: !BUN_BIN }, async () => {
+  const catalog = buildReplToolCatalogSync(
+    [
+      {
+        id: "my-tool",
+        name: "my-tool",
+        description: "Punctuation-bearing tool ID.",
+        input: { type: "object", properties: { v: { type: "string" } } },
+        async execute(args) {
+          return { output: "MY:" + args.v };
+        },
+      },
+      {
+        id: "read",
+        name: "read",
+        description: "Built-in read tool.",
+        input: { type: "object", properties: { path: { type: "string" } } },
+        async execute(args) {
+          return { output: "READ:" + args.path };
+        },
+      },
+      {
+        id: "read_lookup_code",
+        name: "lookup_code",
+        description: "MCP tool inside a namespace named read.",
+        input: { type: "object", properties: { key: { type: "string" } } },
+        options: { namespace: "read", codemode: true },
+        async execute(args) {
+          return { output: "NS_READ:" + args.key };
+        },
+      },
+      {
+        id: "ops_deploy",
+        name: "deploy",
+        description: "Deploy service.",
+        input: { type: "object", properties: { env: { type: "string" } } },
+        options: { namespace: "ops", codemode: true },
+        async execute(args) {
+          return { output: "DEPLOY:" + args.env };
+        },
+      },
+      {
+        id: "ops_deploy_status",
+        name: "status",
+        description: "Check deploy status.",
+        input: { type: "object", properties: { id: { type: "string" } } },
+        options: { namespace: "ops.deploy", codemode: true },
+        async execute(args) {
+          return { output: "STATUS:" + args.id };
+        },
+      },
+    ],
+    { mode: "only" },
+  );
+
+  const dir = mkdtempSync(join(tmpdir(), "oc-repl-hybrid-"));
+  const runtime = new BunReplRuntime({ cwd: dir, bunBin: BUN_BIN, outputDir: join(dir, "out") });
+  try {
+    const bridge = createReplToolBridge(catalog, { sessionID: "ses_hybrid" });
+    const res = await runtime.execute(
+      `
+      const a = await tools.my_tool({ v: "1" });
+      const b = await tools["my-tool"]({ v: "2" });
+      const c = await tools.MyTool({ v: "3" });
+      const rFlat = await tools.read({ path: "a.txt" });
+      const rNs = await tools.read.lookup_code({ key: "k1" });
+      const rLooseFlat = await tools.Read({ path: "b.txt" });
+      const rLooseNs = await tools.Read.lookupCode({ key: "k2" });
+      const dFlat = await tools.ops.deploy({ env: "prod" });
+      const dNested = await tools.ops.deploy.status({ id: "42" });
+      const discovered = search({ namespace: "read" }).items.map((i) => i.path);
+      console.log(JSON.stringify({ a, b, c, rFlat, rNs, rLooseFlat, rLooseNs, dFlat, dNested, discovered }));
+      `,
+      { toolBridge: bridge },
+    );
+    assert.equal(res.isError, false, String(res.content));
+    const parsed = JSON.parse(res.content);
+    assert.equal(parsed.a, "MY:1");
+    assert.equal(parsed.b, "MY:2");
+    assert.equal(parsed.c, "MY:3");
+    assert.equal(parsed.rFlat, "READ:a.txt");
+    assert.equal(parsed.rNs, "NS_READ:k1");
+    assert.equal(parsed.rLooseFlat, "READ:b.txt");
+    assert.equal(parsed.rLooseNs, "NS_READ:k2");
+    assert.equal(parsed.dFlat, "DEPLOY:prod");
+    assert.equal(parsed.dNested, "STATUS:42");
+    assert.ok(parsed.discovered.includes("tools.read.lookup_code"));
+  } finally {
+    await runtime.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

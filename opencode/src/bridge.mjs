@@ -403,11 +403,14 @@ export function createReplToolBridge(
     return mcpNamespacePromise;
   }
 
-  async function assertPluginPermission(entry) {
+  async function assertPluginPermission(entry, callController) {
     if (typeof permissionAssert !== "function" || !toolCtx?.sessionID) return;
     if (isBuiltInSelfAssertingTool(entry)) return;
     if (entry.namespace) {
       const mcpNames = await getMcpNamespaces();
+      if (signal?.aborted || callController.signal.aborted) {
+        throw new Error(`Tool "${entry.id}" cancelled because the REPL cell ended.`);
+      }
       if (mcpNames.has(entry.namespace)) return;
     }
     await permissionAssert({
@@ -443,7 +446,10 @@ export function createReplToolBridge(
       const startedAt = Date.now();
       let isError = false;
       try {
-        await assertPluginPermission(entry);
+        await assertPluginPermission(entry, callController);
+        if (signal?.aborted || callController.signal.aborted) {
+          throw new Error(`Tool "${entry.id}" cancelled because the REPL cell ended.`);
+        }
         const nestedCtx = toolCtx
           ? {
               ...toolCtx,

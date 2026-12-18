@@ -259,9 +259,27 @@ export function createReplModePlugin(defaultOptions = {}) {
       }
 
       /** @type {Map<string, { runtime?: BunReplRuntime, hasExecuted: boolean, pendingResetReason?: string, injectedNotices: Array<{ beforeIndex: number, text: string }> }>} */
+      const CATALOG_TAG_PREFIX = "opencode-repl-mode:catalog:";
+      const MAX_TRACKED_CATALOGS = 64;
+      let catalogSeq = 0;
+      const catalogsByTag = new Map();
+      const catalogNamespaceDescriptions = new WeakMap();
       const sessions = new Map();
       let latestCatalog = null;
       let latestNamespaceDescriptions = new Map();
+
+      function resolveCatalogFromTools(tools) {
+        if (!tools || typeof tools !== "object") return latestCatalog;
+        const cm = tools[CODEMODE_TOOL_NAME];
+        if (!cm || typeof cm !== "object") return null;
+        const schema = cm.input;
+        const tag = schema && typeof schema === "object" ? schema.$comment : undefined;
+        if (typeof tag === "string" && tag.startsWith(CATALOG_TAG_PREFIX)) {
+          delete schema.$comment;
+          return catalogsByTag.get(tag) ?? latestCatalog;
+        }
+        return latestCatalog;
+      }
 
       function getSessionState(sessionId) {
         const key = String(sessionId || "default");
@@ -328,6 +346,12 @@ export function createReplModePlugin(defaultOptions = {}) {
           inlineBudget: opts.inlineBudget,
           mode: opts.mode,
         });
+        const catalogTag = `${CATALOG_TAG_PREFIX}${++catalogSeq}`;
+        catalogsByTag.set(catalogTag, catalog);
+        if (catalogsByTag.size > MAX_TRACKED_CATALOGS) {
+          const oldest = catalogsByTag.keys().next().value;
+          if (oldest !== undefined) catalogsByTag.delete(oldest);
+        }
         latestCatalog = catalog;
 
         editor.add({
@@ -337,6 +361,7 @@ export function createReplModePlugin(defaultOptions = {}) {
           }),
           input: {
             type: "object",
+            $comment: catalogTag,
             properties: {
               code: {
                 type: "string",
@@ -409,7 +434,7 @@ export function createReplModePlugin(defaultOptions = {}) {
               attachments,
               permissionAssert: typeof ctx?.permission?.assert === "function" ? ctx.permission.assert : undefined,
               listMcpServers: typeof ctx?.mcp?.list === "function" ? ctx.mcp.list : undefined,
-              namespaceDescriptions: latestNamespaceDescriptions,
+              namespaceDescriptions: catalogNamespaceDescriptions.get(catalog) ?? latestNamespaceDescriptions,
             });
 
             state.hasExecuted = true;
@@ -469,14 +494,19 @@ export function createReplModePlugin(defaultOptions = {}) {
       await ctx.session.hook("context", (input) => {
         if (!input || typeof input !== "object") return;
 
-        // Completely suppress OpenCode's built-in stateless `execute` tool and its `# Code Mode` system block.
+        // Completely suppress OpenCode's built-in stateless `execute` tool and resolve the catalog bound to this request's codemode tool.
+        const activeCatalog = resolveCatalogFromTools(input.tools);
         if (input.tools && typeof input.tools === "object") {
           delete input.tools.execute;
         }
         if (Array.isArray(input.system)) {
           replaceBuiltInCodeModeInSystem(input.system, (nsDescs) => {
-            if (nsDescs && nsDescs.size > 0) latestNamespaceDescriptions = new Map(nsDescs);
-            return latestCatalog ? latestCatalog.renderCodeModeSection(nsDescs) : "";
+            if (nsDescs && nsDescs.size > 0) {
+              const copied = new Map(nsDescs);
+              latestNamespaceDescriptions = copied;
+              if (activeCatalog) catalogNamespaceDescriptions.set(activeCatalog, copied);
+            }
+            return activeCatalog ? activeCatalog.renderCodeModeSection(nsDescs) : "";
           });
           input.system.push({
             type: "text",
@@ -532,6 +562,7 @@ export function createReplModePlugin(defaultOptions = {}) {
       });
 
       await ctx.session.hook("compaction", (input) => {
+        resolveCatalogFromTools(input?.tools);
         if (Array.isArray(input?.system)) {
           input.system.push({
             type: "text",

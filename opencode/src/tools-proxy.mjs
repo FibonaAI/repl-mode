@@ -240,22 +240,28 @@ function createNamespaceNode(nsPath) {
   };
 }
 
+function mergeBinding(existing, incoming) {
+  if (!existing) return incoming;
+  if (existing === null) return null;
+  const exTool = existing.kind === "tool" || existing.kind === "hybrid" ? existing.callName : undefined;
+  const inTool = incoming.kind === "tool" || incoming.kind === "hybrid" ? incoming.callName : undefined;
+  const exNode = existing.kind === "ns" || existing.kind === "hybrid" ? existing.node : undefined;
+  const inNode = incoming.kind === "ns" || incoming.kind === "hybrid" ? incoming.node : undefined;
+
+  if (exTool && inTool && exTool !== inTool) return null;
+  if (exNode && inNode && exNode !== inNode) return null;
+
+  const callName = exTool ?? inTool;
+  const node = exNode ?? inNode;
+  if (callName && node) return { kind: "hybrid", callName, node };
+  if (callName) return { kind: "tool", callName };
+  if (node) return { kind: "ns", node };
+  return null;
+}
+
 function registerLoose(map, key, value) {
   if (!key) return;
-  if (!map.has(key)) {
-    map.set(key, value);
-    return;
-  }
-  const existing = map.get(key);
-  if (existing === null) return;
-  if (
-    existing.kind === value.kind &&
-    ((existing.kind === "tool" && existing.callName === value.callName) ||
-      (existing.kind === "ns" && existing.node === value.node))
-  ) {
-    return;
-  }
-  map.set(key, null);
+  map.set(key, mergeBinding(map.get(key), value));
 }
 
 /**
@@ -296,12 +302,6 @@ export function buildCatalogState(toolIdentifiers, rawEntries) {
   const exactTools = new Map();
   const looseTools = new Map();
 
-  for (const ident of identifiers) {
-    if (typeof ident !== "string" || !ident) continue;
-    exactTools.set(ident, ident);
-    registerLoose(looseTools, comparableName(ident), { kind: "tool", callName: ident });
-  }
-
   for (let i = 0; i < entries.length; i += 1) {
     const entry = entries[i];
     entry.position = i;
@@ -332,22 +332,37 @@ export function buildCatalogState(toolIdentifiers, rawEntries) {
           const seg = segments[j];
           const nextNsPath = cur.nsPath ? `${cur.nsPath}.${seg}` : seg;
           let existing = cur.exact.get(seg);
-          if (!existing || existing.kind !== "ns") {
-            const childNode = createNamespaceNode(nextNsPath);
-            existing = { kind: "ns", node: childNode };
-            cur.exact.set(seg, existing);
-            registerLoose(cur.loose, comparableName(seg), existing);
+          let childNode = existing && (existing.kind === "ns" || existing.kind === "hybrid") ? existing.node : undefined;
+          if (!childNode) {
+            childNode = createNamespaceNode(nextNsPath);
+            const nsRef = { kind: "ns", node: childNode };
+            const merged = existing ? mergeBinding(existing, nsRef) : nsRef;
+            if (merged) {
+              cur.exact.set(seg, merged);
+              registerLoose(cur.loose, comparableName(seg), nsRef);
+            }
           }
-          cur = existing.node;
+          cur = childNode;
         }
         const leaf = segments[segments.length - 1];
         const toolRef = { kind: "tool", callName };
-        if (!cur.exact.has(leaf)) {
+        const existingLeaf = cur.exact.get(leaf);
+        if (!existingLeaf) {
           cur.exact.set(leaf, toolRef);
+        } else if (existingLeaf.kind === "ns") {
+          cur.exact.set(leaf, { kind: "hybrid", callName, node: existingLeaf.node });
         }
         registerLoose(cur.loose, comparableName(leaf), toolRef);
       }
     }
+  }
+
+  // Fallback for identifier-only callers without rich entry metadata.
+  for (const ident of identifiers) {
+    if (typeof ident !== "string" || !ident) continue;
+    if (exactTools.has(ident)) continue;
+    exactTools.set(ident, ident);
+    registerLoose(looseTools, comparableName(ident), { kind: "tool", callName: ident });
   }
 
   return {
@@ -433,15 +448,25 @@ function resolveInNode(node, prop) {
 }
 
 function resolveRootMember(state, prop) {
-  if (state.exactTools.has(prop)) {
-    return { kind: "tool", callName: state.exactTools.get(prop) };
+  const exactTool = state.exactTools.has(prop) ? state.exactTools.get(prop) : undefined;
+  const exactNsBinding = state.root.exact.get(prop);
+  const exactNode =
+    exactNsBinding && (exactNsBinding.kind === "ns" || exactNsBinding.kind === "hybrid")
+      ? exactNsBinding.node
+      : undefined;
+
+  if (exactTool && exactNode) return { kind: "hybrid", callName: exactTool, node: exactNode };
+  if (exactTool) return { kind: "tool", callName: exactTool };
+  if (exactNsBinding) return exactNsBinding;
+
+  const key = comparableName(prop);
+  const looseTool = state.looseTools.get(key);
+  const looseNs = state.root.loose.get(key);
+  if (looseTool && looseNs) {
+    const merged = mergeBinding(looseTool, looseNs);
+    if (merged) return merged;
   }
-  if (state.root.exact.has(prop)) {
-    return state.root.exact.get(prop);
-  }
-  const looseTool = state.looseTools.get(comparableName(prop));
   if (looseTool) return looseTool;
-  const looseNs = state.root.loose.get(comparableName(prop));
   if (looseNs) return looseNs;
   return undefined;
 }
@@ -461,10 +486,13 @@ export function defineToolGlobals(context, { getCatalog, requireActiveBridge, in
     };
   }
 
-  function makeNamespaceProxy(node, displayPrefix) {
+  function makeNamespaceProxy(node, displayPrefix, callName) {
     const target = () => {};
     return new Proxy(target, {
-      apply() {
+      apply(_target, _thisArg, argList) {
+        if (callName) {
+          return makeToolCaller(displayPrefix, callName)(argList[0]);
+        }
         return Promise.reject(
           new TypeError(
             `tools.${displayPrefix} is a namespace, not a tool. Call a tool inside it or inspect it with search({ namespace: ${JSON.stringify(node.nsPath)} }).`,
@@ -486,6 +514,9 @@ export function defineToolGlobals(context, { getCatalog, requireActiveBridge, in
         }
         if (resolved.kind === "ns") {
           return makeNamespaceProxy(resolved.node, `${displayPrefix}.${prop}`);
+        }
+        if (resolved.kind === "hybrid") {
+          return makeNamespaceProxy(resolved.node, `${displayPrefix}.${prop}`, resolved.callName);
         }
         return makeToolCaller(`${displayPrefix}.${prop}`, resolved.callName);
       },
@@ -525,6 +556,9 @@ export function defineToolGlobals(context, { getCatalog, requireActiveBridge, in
       }
       if (resolved.kind === "ns") {
         return makeNamespaceProxy(resolved.node, prop);
+      }
+      if (resolved.kind === "hybrid") {
+        return makeNamespaceProxy(resolved.node, prop, resolved.callName);
       }
       return makeToolCaller(prop, resolved.callName);
     },
