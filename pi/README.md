@@ -1,6 +1,6 @@
 # pi-repl-mode
 
-**English** · [简体中文](https://github.com/FibonaAI/repl-mode/blob/main/pi/README.zh-CN.md)
+**English** · [简体中文](https://github.com/FibonaAI/repl-mode/blob/main/pi/README-zh-CN.md)
 
 The Pi extension for [REPL Mode](https://github.com/FibonaAI/repl-mode), replacing Pi's built-in stateless `codemode` with a **persistent, process-isolated Node.js REPL**. See the [blog post](https://github.com/FibonaAI/repl-mode/blob/main/docs/blog.md) for design and benchmarks.
 
