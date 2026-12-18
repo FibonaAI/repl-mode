@@ -215,6 +215,60 @@ test("Node REPL reports runtime errors promptly and preserves state", async (t) 
 	assert.equal(runtime.childPid, pidBefore);
 });
 
+test("Node REPL deduplicates subprocess output and distinguishes text from binary data", async (t) => {
+	const { runtime } = createRuntime(t);
+	for (const options of ['{ encoding: "utf8" }', "{}"]) {
+		const result = await runtime.execute(
+			'require("node:child_process").execSync("echo first; echo second; echo problem >&2; exit 7", ' + options + ')',
+		);
+		assert.equal(result.isError, true);
+		const text = resultText(result);
+		assert.match(text, /status:\s*7/);
+		assert.doesNotMatch(text, /output:\s*\[/);
+		assert.equal(text.split("first\nsecond").length, 2);
+		assert.match(text, /stderr:\nproblem/);
+
+		const colored = await runtime.execute(
+			String.raw`require("node:child_process").execSync("printf '\\033[31mfailed check\\033[0m'; exit 1", ${options})`,
+		);
+		assert.equal(colored.isError, true);
+		assert.match(resultText(colored), /stdout:\nfailed check/);
+		assert.doesNotMatch(resultText(colored), /\x1b/);
+	}
+
+	const asyncFail = await runtime.execute(
+		'await require("node:util").promisify(require("node:child_process").exec)("echo alpha; echo beta; exit 4")',
+	);
+	assert.equal(asyncFail.isError, true);
+	assert.match(resultText(asyncFail), /stdout:\nalpha\nbeta/);
+	assert.match(resultText(asyncFail), /code:\s*4/);
+
+	const large = await runtime.execute(
+		'require("node:child_process").execSync("printf %12000s x; exit 2", { encoding: "utf8" })',
+	);
+	assert.match(resultText(large), /2000 more characters/);
+	assert.ok(resultText(large).length < 12000);
+
+	const binary = await runtime.execute(String.raw`require("node:child_process").execSync("printf '\\001\\002'; exit 1")`);
+	assert.match(resultText(binary), /stdout:.*2 bytes/);
+	assert.doesNotMatch(resultText(binary), /\uFFFD/);
+
+	const inherited = await runtime.execute(`
+		class ProcessFailure extends Error {
+			[require("node:util").inspect.custom]() { return "custom process diagnostic"; }
+		}
+		throw Object.assign(new ProcessFailure("failed"), { cmd: "test", killed: false, stdout: "", stderr: "" });
+	`);
+	assert.equal(inherited.isError, true);
+	assert.match(resultText(inherited), /custom process diagnostic/);
+
+	const distinct = await runtime.execute(
+		'throw Object.assign(new Error("custom"), { status: 1, pid: 42, signal: null, output: [null, "extra", ""], stdout: "different", stderr: "" })',
+	);
+	assert.match(resultText(distinct), /extra/);
+	assert.match(resultText(distinct), /different/);
+});
+
 test("Node REPL formats uncaught errors with inspect so subprocess stdout, metadata, causes, and objects are preserved", async (t) => {
 	const { runtime } = createRuntime(t);
 	const init = await runtime.execute("var marker = 7;");
