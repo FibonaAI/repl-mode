@@ -247,6 +247,11 @@ function sendIpcWithJsonFallback(message, jsonFallbackMessage) {
 const jsonClone = (value) => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)));
 
 const scope = new AsyncLocalStorage();
+let activeSpan;
+const onRuntimeError = (err) => {
+	const span = scope.getStore() ?? activeSpan;
+	if (span && !span.settled) span.finish(err);
+};
 const input = new PassThrough();
 const output = new PassThrough();
 output.resume();
@@ -259,6 +264,13 @@ const replServer = repl.start({
 	useGlobal: false,
 	ignoreUndefined: true,
 	breakEvalOnSigint: true,
+	// Node 25.9+ (including Node 26+) removed the REPL domain and added public
+	// options.handleError; always return "ignore" so late errors never run the
+	// default writer (which can crash the child on throwing inspect.custom).
+	handleError(err) {
+		onRuntimeError(err);
+		return "ignore";
+	},
 });
 
 // Keep the child alive on SIGINT so breakEvalOnSigint interrupts synchronous JS loops
@@ -407,7 +419,6 @@ registerHooks({
 });
 
 const evalFn = replServer.eval.bind(replServer);
-let activeSpan;
 let nextHostCallId = 1;
 const EMPTY_FROZEN_TOOLS = Object.freeze([]);
 let cachedCatalog = {
@@ -640,26 +651,7 @@ Object.defineProperties(replServer.context, {
 	},
 });
 
-// Node 26 removed the REPL domain and routes runtime errors to REPLServer._handleError(),
-// which only writes to the REPL output stream and never invokes the eval callback.
-// Finish the active cell directly; Node 22 has no _handleError and keeps using _domain.
-const originalHandleError =
-	typeof replServer._handleError === "function" ? replServer._handleError.bind(replServer) : undefined;
-if (originalHandleError) {
-	replServer._handleError = function handleReplRuntimeError(error) {
-		const span = scope.getStore() ?? activeSpan;
-		if (span && !span.settled) {
-			span.finish(error);
-			return;
-		}
-		return originalHandleError(error);
-	};
-}
-
-const onRuntimeError = (err) => {
-	const span = scope.getStore() ?? activeSpan;
-	if (span && !span.settled) span.finish(err);
-};
+// Node <=25.8 routes REPL runtime errors through _domain; Node 25.9+ uses options.handleError above.
 replServer._domain?.removeAllListeners?.("error");
 replServer._domain?.on("error", onRuntimeError);
 process.on("uncaughtException", onRuntimeError);
