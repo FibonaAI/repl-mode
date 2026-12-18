@@ -1,6 +1,6 @@
 {
   "name": "pi-repl-mode",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A Pi extension that replaces built-in codemode with a persistent, process-isolated Node.js REPL.",
   "type": "module",
   "license": "MIT",
