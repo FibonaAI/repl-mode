@@ -9,11 +9,17 @@ import { fileURLToPath } from "node:url";
 import { BunReplRuntime } from "../src/bun-repl.mjs";
 
 const PLUGIN_DIR = fileURLToPath(new URL("..", import.meta.url));
+const MOCK_MCP_SERVER = fileURLToPath(new URL("./fixtures/mock-mcp-server.mjs", import.meta.url));
 const PNG_1X1_BASE64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 
 function resolveOpenCodeBin() {
-  const candidates = [process.env.OPENCODE_BIN, "/tmp/oc-cli-243/package/bin/opencode", "opencode"].filter(Boolean);
+  const candidates = [
+    process.env.OPENCODE_BIN,
+    "/tmp/oc-cli-263/package/bin/opencode",
+    "/tmp/oc-cli-243/package/bin/opencode",
+    "opencode",
+  ].filter(Boolean);
   for (const bin of candidates) {
     const res = spawnSync(bin, ["--version"], { encoding: "utf8", timeout: 5000 });
     if (res.status === 0 && /opencode v2\./i.test(res.stdout + res.stderr)) return bin;
@@ -30,6 +36,10 @@ async function runOpenCodeWithMockServer({
   extraCliArgs = [],
   reuseXdg,
   modelCapabilities,
+  extraPlugins = [],
+  mcpServers,
+  permissions,
+  experimental,
 }) {
   const root = reuseXdg ? reuseXdg.root : mkdtempSync(join(tmpdir(), "oc-repl-plugin-e2e-"));
   const ws = reuseXdg ? reuseXdg.ws : join(root, "ws");
@@ -171,7 +181,10 @@ async function runOpenCodeWithMockServer({
     update: "disable",
     share: "disabled",
     automations: false,
-    plugins: [{ package: PLUGIN_DIR, options: pluginOptions }],
+    ...(experimental ? { experimental } : {}),
+    ...(permissions ? { permissions } : {}),
+    ...(mcpServers ? { mcp: { servers: mcpServers } } : {}),
+    plugins: [...extraPlugins, { package: PLUGIN_DIR, options: pluginOptions }],
     tool_output: { max_lines: 50000, max_bytes: 200000 },
     providers: {
       openai: {
@@ -257,8 +270,10 @@ test("opencode-repl-mode (mode=only): collapses all tools into codemode, leaves 
               code: `
                 var persisted = await tools.read({ path: "hello.txt" });
                 var skillOut = await tools.skill({ id: "demo-skill" });
+                var imgOut = await tools.read({ path: "dot.png" });
                 await tools.write({ path: "out.txt", content: "written-by-repl" });
-                console.log("TURN1:" + persisted.includes("hello-from-workspace") + ":skill=" + String(skillOut).includes("DEMO_SKILL_BODY") + ":hasQ=" + ALL_TOOLS.some((t) => t.name === "question") + ":hasSub=" + ALL_TOOLS.some((t) => t.name === "subagent") + ":env=" + ("REPL_ENV" in process.env));
+                var allPaths = search({ limit: 50 }).items.map((t) => t.path);
+                console.log("TURN1:" + (persisted?.type === "text" && persisted.content.includes("hello-from-workspace")) + ":skill=" + String(skillOut?.content ?? skillOut).includes("DEMO_SKILL_BODY") + ":img=" + (imgOut?.type === "media") + ":hasQ=" + allPaths.includes("tools.question") + ":hasSub=" + allPaths.includes("tools.subagent") + ":env=" + ("REPL_ENV" in process.env));
               `,
             },
           },
@@ -269,7 +284,7 @@ test("opencode-repl-mode (mode=only): collapses all tools into codemode, leaves 
             args: {
               code: `
                 image("dot.png");
-                console.log("TURN2:" + persisted.includes("hello-from-workspace"));
+                console.log("TURN2:" + Boolean(persisted?.content?.includes("hello-from-workspace")));
               `,
             },
           },
@@ -295,17 +310,25 @@ test("opencode-repl-mode (mode=only): collapses all tools into codemode, leaves 
     assert.equal(params.properties.timeout.exclusiveMinimum, 0);
     assert.match(params.properties.timeout.description, /default 300/);
 
-    // Built-in `# Code Mode` prompt block is stripped; our REPL prompt is present without $REPL_ENV guidance.
+    assert.ok(!(codemodeTool?.description ?? "").includes("Nested tools:"), "codemode.description must stay fixed without Nested tools");
+
+    // Built-in `# Code Mode` block is replaced in-place with REPL catalog; sibling system blocks remain intact.
     const devText = firstReq.input.find((m) => m.role === "developer")?.content ?? "";
-    assert.ok(!devText.includes("# Code Mode\n"));
+    assert.ok(devText.includes("# Code Mode\n"), "Expected REPL # Code Mode catalog section in system prompt");
+    assert.ok(devText.includes("inside `codemode`"), "Expected REPL-owned # Code Mode intro (not built-in execute)");
+    assert.ok(!devText.includes("inside `execute`"), "Built-in execute # Code Mode block must be replaced");
+    assert.ok(devText.includes("- tools.read({"), "Expected hidden direct tool tools.read full TS signature in # Code Mode");
     assert.ok(!devText.includes("No Code Mode tools are currently available."));
+    assert.ok(devText.includes("<env>"), "Expected OpenCode <env> block to remain intact");
+    assert.ok(devText.includes("Today's date:"), "Expected OpenCode date block to remain intact");
     assert.ok(devText.includes("Persistent Bun REPL"));
     assert.ok(!devText.includes("$REPL_ENV"));
 
-    // Verify turn 1 & turn 2 tool outputs + nested write + bridged skill/question/subagent + image block on wire.
+    // Verify turn 1 & turn 2 tool outputs + nested write + bridged skill/question/subagent + image attachment on wire.
     assert.equal(readFileSync(join(run.env.ws, "out.txt"), "utf8"), "written-by-repl");
     const turn2Input = JSON.stringify(run.primaryRequests[1].input);
-    assert.ok(turn2Input.includes("TURN1:true:skill=true:hasQ=true:hasSub=true:env=false"));
+    assert.ok(turn2Input.includes("TURN1:true:skill=true:img=true:hasQ=true:hasSub=true:env=false"), turn2Input);
+    assert.ok(turn2Input.includes("input_image") || turn2Input.includes("data:image/png;base64,"), "Expected tools.read media attachment forwarded to model");
 
     const turn3Input = JSON.stringify(run.primaryRequests[2].input);
     assert.ok(turn3Input.includes("TURN2:true"));
@@ -332,17 +355,35 @@ test("opencode-repl-mode (mode=only): collapses all tools into codemode, leaves 
   }
 });
 
-test("opencode-repl-mode (mode=on + allowPackageInstall=true): keeps direct tools, suppresses execute, exposes $REPL_ENV", { skip: !OPENCODE_BIN }, async () => {
+test("opencode-repl-mode (mode=on + allowPackageInstall=true): keeps direct tools, bridges direct + opencode codemode tools, suppresses execute, exposes $REPL_ENV", { skip: !OPENCODE_BIN }, async () => {
   let run;
   try {
     run = await runOpenCodeWithMockServer({
       pluginOptions: { mode: "on", allowPackageInstall: true, excludeTools: ["websearch", "webfetch"] },
+      setupWorkspace(ws) {
+        writeFileSync(join(ws, "note.txt"), "ON_MODE_NOTE_42\n", "utf8");
+      },
       scriptTurns: [
         {
           toolCall: {
             name: "codemode",
             args: {
-              code: 'console.log("ENV_OK:" + Boolean(process.env.REPL_ENV) + ":SHIM:" + (await Bun.file(process.env.REPL_ENV + "/bin/bun").exists()));',
+              code: `
+                const [noteRes, wtRes, modelsFound] = await Promise.all([
+                  tools.read({ path: "note.txt" }),
+                  tools.opencode.worktree_list(),
+                  tools.search({ namespace: "opencode", query: "models" }),
+                ]);
+                const modelsRes = await tools.opencode.models({});
+                console.log(JSON.stringify({
+                  envOk: Boolean(process.env.REPL_ENV),
+                  shimOk: await Bun.file(process.env.REPL_ENV + "/bin/bun").exists(),
+                  noteOk: noteRes?.type === "text" && noteRes.content.includes("ON_MODE_NOTE_42"),
+                  wtOk: Array.isArray(wtRes?.worktrees),
+                  modelsSearch0: modelsFound.items[0]?.path,
+                  modelsOk: Boolean(modelsRes && typeof modelsRes === "object"),
+                }));
+              `,
             },
           },
         },
@@ -362,9 +403,20 @@ test("opencode-repl-mode (mode=on + allowPackageInstall=true): keeps direct tool
 
     const devText = firstReq.input.find((m) => m.role === "developer")?.content ?? "";
     assert.ok(devText.includes("$REPL_ENV"));
+    assert.ok(devText.includes("# Code Mode\n"));
+    assert.ok(devText.includes("remain normal tool calls and are also callable via `tools.<name>(args)`"));
+    assert.doesNotMatch(devText, /- tools\.read\(/, "mode=on must not duplicate direct top-level tools in # Code Mode");
+    assert.match(devText, /- opencode \(more: search\)/);
+    assert.ok(devText.includes("tools.opencode.worktree_list()"));
 
-    const turn2Input = JSON.stringify(run.primaryRequests[1].input);
-    assert.ok(turn2Input.includes("ENV_OK:true:SHIM:true"));
+    const outItem = run.primaryRequests[1].input.find((m) => m.type === "function_call_output");
+    const parsed = JSON.parse(outItem?.output ?? "{}");
+    assert.equal(parsed.envOk, true);
+    assert.equal(parsed.shimOk, true);
+    assert.equal(parsed.noteOk, true);
+    assert.equal(parsed.wtOk, true);
+    assert.equal(parsed.modelsSearch0, "tools.opencode.models");
+    assert.equal(parsed.modelsOk, true);
   } finally {
     if (run) rmSync(run.env.root, { recursive: true, force: true });
   }
@@ -459,7 +511,7 @@ test("opencode-repl-mode defaults to mode=pure, which removes built-in file/shel
           toolCall: {
             name: "codemode",
             args: {
-              code: 'var names = ALL_TOOLS.map((t) => t.id); console.log("PURE:" + ["read","edit","patch","write","shell","grep","glob"].filter((n) => names.includes(n)).length + ":web=" + names.includes("webfetch") + ":skill=" + names.includes("skill"));',
+              code: 'var paths = search({ limit: 50 }).items.map((t) => t.path); console.log("PURE:" + ["tools.read","tools.edit","tools.patch","tools.write","tools.shell","tools.grep","tools.glob"].filter((p) => paths.includes(p)).length + ":web=" + paths.includes("tools.webfetch") + ":skill=" + paths.includes("tools.skill"));',
             },
           },
         },
@@ -470,8 +522,10 @@ test("opencode-repl-mode defaults to mode=pure, which removes built-in file/shel
     assert.deepEqual(run.primaryRequests[0].tools.map((t) => t.name), ["codemode"]);
     const cmTool = run.primaryRequests[0].tools[0];
     const description = cmTool.description ?? cmTool.function?.description ?? "";
-    assert.doesNotMatch(description, /tools\.read\b/);
+    assert.doesNotMatch(description, /Nested tools:/);
     const devText = run.primaryRequests[0].input.find((m) => m.role === "developer")?.content ?? "";
+    assert.doesNotMatch(devText, /- tools\.read\(/);
+    assert.ok(devText.includes("- tools.skill("));
     assert.ok(!devText.includes("Prefer `codemode` over chaining"));
     assert.ok(JSON.stringify(run.primaryRequests[1].input).includes("PURE:0:web=true:skill=true"));
   } finally {
@@ -512,5 +566,343 @@ test("opencode-repl-mode reports an idle memory reset to the model instead of ru
     assert.ok(JSON.stringify(run.primaryRequests[3].input).includes("FRESH:undefined"));
   } finally {
     if (run) rmSync(run.env.root, { recursive: true, force: true });
+  }
+});
+
+test("opencode-repl-mode bridges real stdio MCP servers with dot-namespace calls and surfaces unlisted namespaces", { skip: !OPENCODE_BIN }, async () => {
+  const secret = "OC_MCP_SECRET_77";
+  const logRoot = mkdtempSync(join(tmpdir(), "oc-repl-mcp-log-"));
+  const logFile = join(logRoot, "mcp.jsonl");
+  let run;
+  try {
+    run = await runOpenCodeWithMockServer({
+      pluginOptions: { mode: "pure", inlineBudget: 0 },
+      mcpServers: {
+        demo_vault: {
+          type: "local",
+          command: [process.execPath, MOCK_MCP_SERVER],
+          environment: {
+            MOCK_MCP_SECRET: secret,
+            MOCK_MCP_LOG_FILE: logFile,
+          },
+        },
+      },
+      scriptTurns: [
+        {
+          toolCall: {
+            name: "codemode",
+            args: {
+              code: `
+                const found = search({ namespace: "demo_vault" });
+                const byDot = await tools.demo_vault.lookup_code({ key: "alpha" });
+                const byFlat = await tools.demo_vault_lookup_code({ key: "beta" });
+                console.log(JSON.stringify({ foundPath: found.items[0]?.path, foundSig: found.items[0]?.signature, byDot, byFlat }));
+              `,
+            },
+          },
+        },
+        { text: "mcp ok" },
+      ],
+    });
+
+    assert.equal(run.exitCode, 0, run.stderr);
+    const cmDesc = run.primaryRequests[0].tools.find((t) => t.name === "codemode")?.description ?? "";
+    assert.doesNotMatch(cmDesc, /Nested tools:/);
+
+    const devText = run.primaryRequests[0].input.find((m) => m.role === "developer")?.content ?? "";
+    assert.ok(devText.includes("<env>"), "Expected <env> preserved alongside MCP servers");
+    assert.ok(devText.includes("# Code Mode\n"), "Expected # Code Mode section in system prompt");
+    assert.ok(!devText.includes("inside `execute`"), "Expected built-in execute # Code Mode replaced");
+    assert.match(devText, /## Namespaces/);
+    assert.match(devText, /- demo_vault$/m);
+    assert.doesNotMatch(devText, /lookup_code/, "Unpinned MCP tool signature must not leak into # Code Mode");
+
+    const turn2 = JSON.stringify(run.primaryRequests[1].input);
+    assert.ok(turn2.includes(`${secret}:alpha`), turn2);
+    assert.ok(turn2.includes(`${secret}:beta`), turn2);
+    assert.ok(turn2.includes("tools.demo_vault.lookup_code"), turn2);
+
+    const mcpLog = readFileSync(logFile, "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    assert.equal(mcpLog.filter((e) => e.method === "tools/call").length, 2);
+  } finally {
+    if (run) rmSync(run.env.root, { recursive: true, force: true });
+    rmSync(logRoot, { recursive: true, force: true });
+  }
+});
+
+test("opencode-repl-mode enforces OpenCode permission deny rules on custom plugin tools without breaking path-scoped built-ins", { skip: !OPENCODE_BIN }, async () => {
+  const extraPluginDir = mkdtempSync(join(tmpdir(), "oc-repl-extra-plugin-"));
+  writeFileSync(
+    join(extraPluginDir, "package.json"),
+    JSON.stringify({ name: "extra-perm-plugin", type: "module", main: "./index.mjs" }),
+  );
+  writeFileSync(
+    join(extraPluginDir, "index.mjs"),
+    `export default {
+      id: "extra-perm-plugin",
+      async setup(ctx) {
+        await ctx.tool.transform((editor) => {
+          editor.add({
+            name: "blocked_plugin_tool",
+            description: "Should be denied by permission rule.",
+            input: { type: "object", properties: {} },
+            options: { codemode: false },
+            async execute() { return { content: "SHOULD_NOT_RUN" }; },
+          });
+          editor.add({
+            name: "allowed_plugin_tool",
+            description: "Allowed plugin tool.",
+            input: { type: "object", properties: {} },
+            options: { codemode: false },
+            async execute() { return { content: "PLUGIN_ALLOWED" }; },
+          });
+        });
+      },
+    };`,
+  );
+
+  let run;
+  try {
+    run = await runOpenCodeWithMockServer({
+      pluginOptions: { mode: "only", excludeTools: ["websearch", "webfetch"] },
+      extraPlugins: [extraPluginDir],
+      permissions: [
+        { action: "blocked_plugin_tool", resource: "*", effect: "deny" },
+        { action: "edit", resource: "*", effect: "deny" },
+        { action: "edit", resource: "src/**", effect: "allow" },
+      ],
+      setupWorkspace(ws) {
+        mkdirSync(join(ws, "src"), { recursive: true });
+        writeFileSync(join(ws, "src", "ok.txt"), "before\n", "utf8");
+        writeFileSync(join(ws, "blocked.txt"), "stay\n", "utf8");
+      },
+      scriptTurns: [
+        {
+          toolCall: {
+            name: "codemode",
+            args: {
+              code: `
+                const okPlugin = await tools.allowed_plugin_tool({});
+                let blockedPluginErr = "";
+                try { await tools.blocked_plugin_tool({}); } catch (e) { blockedPluginErr = e.message; }
+                await tools.edit({ path: "src/ok.txt", oldString: "before", newString: "after" });
+                let blockedEditErr = "";
+                try { await tools.edit({ path: "blocked.txt", oldString: "stay", newString: "nope" }); } catch (e) { blockedEditErr = e.message; }
+                console.log(JSON.stringify({ okPlugin, blockedPluginErr, blockedEditErr }));
+              `,
+            },
+          },
+        },
+        { text: "perm ok" },
+      ],
+    });
+
+    assert.equal(run.exitCode, 0, run.stderr);
+    const turn2 = JSON.stringify(run.primaryRequests[1].input);
+    assert.ok(turn2.includes("PLUGIN_ALLOWED"), turn2);
+    assert.ok(!turn2.includes("SHOULD_NOT_RUN"), turn2);
+    assert.match(turn2, /Permission denied: blocked_plugin_tool/);
+    assert.equal(readFileSync(join(run.env.ws, "src", "ok.txt"), "utf8"), "after\n");
+    assert.equal(readFileSync(join(run.env.ws, "blocked.txt"), "utf8"), "stay\n");
+    assert.ok(turn2.includes("blockedEditErr") && /Permission|denied/i.test(turn2));
+  } finally {
+    if (run) rmSync(run.env.root, { recursive: true, force: true });
+    rmSync(extraPluginDir, { recursive: true, force: true });
+  }
+});
+
+test("opencode-repl-mode cleanly overrides experimental full_codemode and codemode_repl while preserving system instructions", { skip: !OPENCODE_BIN }, async () => {
+  let run;
+  try {
+    run = await runOpenCodeWithMockServer({
+      pluginOptions: { mode: "pure" },
+      experimental: { full_codemode: true, codemode_repl: true },
+      scriptTurns: [
+        {
+          toolCall: {
+            name: "codemode",
+            args: { code: 'var x = 41; console.log("STEP1:" + x);' },
+          },
+        },
+        {
+          toolCall: {
+            name: "codemode",
+            args: { code: 'console.log("STEP2:" + (x + 1));' },
+          },
+        },
+        { text: "override ok" },
+      ],
+    });
+
+    assert.equal(run.exitCode, 0, run.stderr);
+    assert.deepEqual(
+      run.primaryRequests[0].tools.map((t) => t.name),
+      ["codemode"],
+    );
+    const devText = run.primaryRequests[0].input.find((m) => m.role === "developer")?.content ?? "";
+    assert.ok(devText.includes("# Code Mode\n"));
+    assert.ok(!devText.includes("inside `execute`"));
+    assert.ok(devText.includes("<env>"));
+    assert.ok(devText.includes("Persistent Bun REPL"));
+    assert.ok(JSON.stringify(run.primaryRequests[2].input).includes("STEP2:42"));
+  } finally {
+    if (run) rmSync(run.env.root, { recursive: true, force: true });
+  }
+});
+
+test("opencode-repl-mode covers keepTopLevelTools, inlineBudget > 0, plugin pinned/unpinned tools, shell/glob/grep, Promise.all, keyword search, and errors", { skip: !OPENCODE_BIN }, async () => {
+  const extraPluginDir = mkdtempSync(join(tmpdir(), "oc-repl-exposure-plugin-"));
+  writeFileSync(
+    join(extraPluginDir, "package.json"),
+    JSON.stringify({ name: "exposure-matrix-plugin", type: "module", main: "./index.mjs" }),
+  );
+  writeFileSync(
+    join(extraPluginDir, "index.mjs"),
+    `export default {
+      id: "exposure-matrix-plugin",
+      async setup(ctx) {
+        await ctx.tool.transform((editor) => {
+          if (typeof editor.namespace === "function") {
+            editor.namespace({ name: "acme", description: "Acme telemetry and warehouse ledger tools." });
+          }
+          editor.add({
+            name: "pinned",
+            description: "Pinned acme helper for widgets.",
+            input: {
+              type: "object",
+              properties: { tag: { type: "string", description: "Widget tag" } },
+              required: ["tag"],
+            },
+            output: { type: "object", properties: { pinnedTag: { type: "string" } }, required: ["pinnedTag"] },
+            options: { namespace: "acme", codemode: { pinned: true, description: "Pinned acme helper." } },
+            async execute(args) { return { output: { pinnedTag: "P:" + args.tag } }; },
+          });
+          editor.add({
+            name: "unpinned",
+            description: "Unpinned acme inventory inspector.",
+            input: {
+              type: "object",
+              properties: { sku: { type: "string" } },
+              required: ["sku"],
+            },
+            output: { type: "object", properties: { sku: { type: "string" } }, required: ["sku"] },
+            options: { namespace: "acme", codemode: true },
+            async execute(args) { return { output: { sku: "U:" + args.sku } }; },
+          });
+          editor.add({
+            name: "standalone_cm",
+            description: "Standalone codemode diagnostics tool.",
+            input: { type: "object", properties: { label: { type: "string" } }, required: ["label"] },
+            output: { type: "object", properties: { label: { type: "string" } }, required: ["label"] },
+            options: { codemode: true },
+            async execute(args) { return { output: { label: "S:" + args.label } }; },
+          });
+          editor.add({
+            name: "direct_plugin_echo",
+            description: "Direct plugin echo tool.",
+            input: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+            output: { type: "string" },
+            options: { codemode: false },
+            async execute(args) { return { output: "D:" + args.text }; },
+          });
+        });
+      },
+    };`,
+  );
+
+  let run;
+  try {
+    run = await runOpenCodeWithMockServer({
+      pluginOptions: {
+        mode: "only",
+        keepTopLevelTools: ["question"],
+        inlineBudget: 4000,
+        excludeTools: ["websearch", "webfetch"],
+      },
+      extraPlugins: [extraPluginDir],
+      setupWorkspace(ws) {
+        writeFileSync(join(ws, "sample.txt"), "hello\nMARKER_99\nworld\n", "utf8");
+      },
+      scriptTurns: [
+        {
+          toolCall: {
+            name: "codemode",
+            args: {
+              code: `
+                const [pRes, uRes, sRes, dRes, looseRead, shellRes, globRes, grepRes] = await Promise.all([
+                  tools.acme.pinned({ tag: "t1" }),
+                  tools.acme.unpinned({ sku: "s1" }),
+                  tools.standalone_cm({ label: "l1" }),
+                  tools.direct_plugin_echo({ text: "ok" }),
+                  tools.Read({ path: "sample.txt" }),
+                  tools.shell({ command: "echo SHELL_OK_99" }),
+                  tools.glob({ pattern: "*.txt" }),
+                  tools.grep({ pattern: "MARKER_99" }),
+                ]);
+                const kw = search("inventory inspector");
+                const alias = await tools.search("diagnostics");
+                let nsErr = "";
+                try { await tools.acme(); } catch (e) { nsErr = e.message; }
+                let missingErr = "";
+                try { await tools.no_such_tool_xyz({}); } catch (e) { missingErr = e.message; }
+                console.log(JSON.stringify({
+                  pRes,
+                  uRes,
+                  sRes,
+                  dRes,
+                  looseReadOk: looseRead?.type === "text" && looseRead.content.includes("MARKER_99"),
+                  shellOk: shellRes?.exitCode === 0 && String(shellRes?.output ?? "").includes("SHELL_OK_99"),
+                  globOk: JSON.stringify(globRes).includes("sample.txt"),
+                  grepOk: JSON.stringify(grepRes).includes("MARKER_99"),
+                  kw0: kw.items[0]?.path,
+                  alias0: alias.items[0]?.path,
+                  nsErr,
+                  missingErr,
+                }));
+              `,
+            },
+          },
+        },
+        { text: "matrix ok" },
+      ],
+    });
+
+    assert.equal(run.exitCode, 0, run.stderr);
+    const firstReq = run.primaryRequests[0];
+    assert.deepEqual(
+      firstReq.tools.map((t) => t.name).sort(),
+      ["codemode", "question"],
+      "keepTopLevelTools should retain question alongside codemode",
+    );
+
+    const devText = firstReq.input.find((m) => m.role === "developer")?.content ?? "";
+    assert.ok(devText.includes("Your direct tools (question) remain normal tool calls"));
+    assert.doesNotMatch(devText, /- tools\.question\(/);
+    assert.ok(devText.includes("- tools.direct_plugin_echo({"));
+    assert.ok(devText.includes("- tools.standalone_cm({"), "inlineBudget > 0 should inline unpinned standalone codemode tool");
+    assert.ok(devText.includes("tools.acme.pinned({"));
+    assert.ok(devText.includes("tools.acme.unpinned({"), "inlineBudget > 0 should inline unpinned namespaced codemode tool");
+    assert.match(devText, /- acme(?: \/\/ Acme telemetry and warehouse ledger tools\.)?$/m, "acme should not show (more: search) when all its tools are inlined");
+
+    const outItem = run.primaryRequests[1].input.find((m) => m.type === "function_call_output");
+    const parsed = JSON.parse(outItem?.output ?? "{}");
+    assert.deepEqual(parsed.pRes, { pinnedTag: "P:t1" });
+    assert.deepEqual(parsed.uRes, { sku: "U:s1" });
+    assert.deepEqual(parsed.sRes, { label: "S:l1" });
+    assert.equal(parsed.dRes, "D:ok");
+    assert.equal(parsed.looseReadOk, true);
+    assert.equal(parsed.shellOk, true);
+    assert.equal(parsed.globOk, true);
+    assert.equal(parsed.grepOk, true);
+    assert.equal(parsed.kw0, "tools.acme.unpinned");
+    assert.equal(parsed.alias0, "tools.standalone_cm");
+    assert.match(parsed.nsErr, /is a namespace, not a tool/);
+    assert.match(parsed.missingErr, /does not exist/);
+  } finally {
+    if (run) rmSync(run.env.root, { recursive: true, force: true });
+    rmSync(extraPluginDir, { recursive: true, force: true });
   }
 });

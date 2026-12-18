@@ -14,7 +14,8 @@
   },
   "scripts": {
     "test": "npm --prefix pi test && npm --prefix opencode test && node --test tests/*.test.mjs",
-    "test:smoke:pi": "node pi/scripts/smoke-live.mjs"
+    "test:smoke:pi": "node pi/scripts/smoke-live.mjs",
+    "test:smoke:opencode": "node opencode/scripts/smoke-live.mjs"
   },
   "keywords": [
     "pi-package",

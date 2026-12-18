@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BunReplRuntime } from "../src/bun-repl.mjs";
 import { buildReplToolCatalogSync, createReplToolBridge } from "../src/bridge.mjs";
-import { createReplModePlugin } from "../src/index.mjs";
+import { buildCatalogState, runCatalogSearch } from "../src/tools-proxy.mjs";
+import { createReplModePlugin, normalizeOptions, replaceBuiltInCodeModeInSystem } from "../src/index.mjs";
 
 const PNG_1X1_BASE64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
@@ -269,13 +270,23 @@ test("BunReplRuntime bridges tools.*, discovery helpers, and image()", { skip: !
         tools.echo_tool({ msg: "one" }),
         tools.echo_tool({ msg: "two" }),
       ]);
-      const found = await searchTools("greeting");
-      const desc = await describeTool("echo_tool");
-      const ns = await describeNamespace("demo");
+      const allRes = search({});
+      const found = search("greeting");
+      const ns = await search({ namespace: "demo" });
       let errMsg = "";
       try { await tools.fail_tool({}); } catch (e) { errMsg = e.message; }
       image("tiny.png");
-      console.log(JSON.stringify({ a, b, allLen: ALL_TOOLS.length, found0: found[0]?.name, hasDesc: desc.includes("Echo"), hasNs: ns.includes("echo_tool"), errMsg }));
+      console.log(JSON.stringify({
+        a,
+        b,
+        allLen: allRes.items.length,
+        found0: found.items[0]?.path,
+        hasDesc: Boolean(found.items[0]?.description?.includes("Echo")),
+        hasSig: Boolean(found.items[0]?.signature?.includes("msg: string")),
+        ns0: ns.items[0]?.path,
+        noLegacyGlobals: typeof ALL_TOOLS === "undefined" && typeof searchTools === "undefined" && typeof describeTool === "undefined" && typeof describeNamespace === "undefined",
+        errMsg,
+      }));
     `,
       { toolBridge: bridge, calls },
     );
@@ -289,9 +300,11 @@ test("BunReplRuntime bridges tools.*, discovery helpers, and image()", { skip: !
     assert.equal(parsed.a, "echo:one");
     assert.equal(parsed.b, "echo:two");
     assert.equal(parsed.allLen, 2);
-    assert.equal(parsed.found0, "echo_tool");
+    assert.equal(parsed.found0, "tools.demo.echo_tool");
     assert.equal(parsed.hasDesc, true);
-    assert.equal(parsed.hasNs, true);
+    assert.equal(parsed.hasSig, true);
+    assert.equal(parsed.ns0, "tools.demo.echo_tool");
+    assert.equal(parsed.noLegacyGlobals, true);
     assert.equal(parsed.errMsg, "expected-tool-failure");
     assert.equal(filePart.mime, "image/png");
     assert.ok(filePart.uri.startsWith("data:image/png;base64,"));
@@ -443,7 +456,7 @@ test("opencode-repl-mode isolates tool catalogs per tool.transform and handles c
           const own = await tools.foo_bar({ v: "9" });
           let betaErr = "";
           try { await tools.beta_only({}); } catch (e) { betaErr = e.message; }
-          console.log(JSON.stringify({ own, hasBeta: ALL_TOOLS.some(t => t.name === "beta_only"), betaErr }));
+          console.log(JSON.stringify({ own, hasBeta: search({}).items.some(t => t.path === "tools.beta_only"), betaErr }));
         `,
       },
       { sessionID: "sess-sub", id: "call-2" },
@@ -457,4 +470,354 @@ test("opencode-repl-mode isolates tool catalogs per tool.transform and handles c
     await cleanup();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("replaceBuiltInCodeModeInSystem swaps only core/codemode in-place and preserves sibling instruction blocks", () => {
+  const system = [
+    { type: "text", text: "You are an AI agent running in OpenCode." },
+    {
+      type: "text",
+      text: "# Code Mode\n\n## Namespaces\n- opencode // Tools for managing OpenCode itself. (more: search)\n\n<available_skills>\n</available_skills>\n\nInstructions from: AGENTS.md\n\nToday's date: Fri\n\n<env>cwd</env>",
+      metadata: {
+        experimental: {
+          instructions: [
+            { key: "core/codemode", text: "# Code Mode\n\n## Namespaces\n- opencode // Tools for managing OpenCode itself. (more: search)" },
+            { key: "core/skill-guidance", text: "<available_skills>\n</available_skills>" },
+            { key: "core/instructions", text: "Instructions from: AGENTS.md" },
+            { key: "core/date", text: "Today's date: Fri" },
+            { key: "core/environment", text: "<env>cwd</env>" },
+          ],
+        },
+      },
+    },
+  ];
+
+  let capturedNsDescs;
+  replaceBuiltInCodeModeInSystem(system, (nsDescs) => {
+    capturedNsDescs = nsDescs;
+    return "# Code Mode\n\nCustom REPL catalog";
+  });
+  assert.equal(capturedNsDescs.get("opencode"), "Tools for managing OpenCode itself.");
+  assert.equal(system.length, 2);
+  assert.ok(system[1].text.includes("Custom REPL catalog"));
+  assert.ok(!system[1].text.includes("Tools for managing OpenCode itself."));
+  assert.ok(system[1].text.includes("<available_skills>"));
+  assert.ok(system[1].text.includes("Instructions from: AGENTS.md"));
+  assert.ok(system[1].text.includes("Today's date: Fri"));
+  assert.ok(system[1].text.includes("<env>cwd</env>"));
+  assert.deepEqual(
+    system[1].metadata.experimental.instructions.map((e) => e.key),
+    ["core/codemode", "core/skill-guidance", "core/instructions", "core/date", "core/environment"],
+  );
+
+  // Empty replacement removes core/codemode while keeping siblings intact.
+  replaceBuiltInCodeModeInSystem(system, () => "");
+  assert.deepEqual(
+    system[1].metadata.experimental.instructions.map((e) => e.key),
+    ["core/skill-guidance", "core/instructions", "core/date", "core/environment"],
+  );
+  assert.ok(!system[1].text.includes("# Code Mode"));
+
+  // Plain-text fallback without metadata preserves trailing text.
+  const plain = [{ type: "text", text: "No Code Mode tools are currently available.\n\n<env>kept</env>" }];
+  replaceBuiltInCodeModeInSystem(plain, () => "# Code Mode\n\nInjected");
+  assert.equal(plain.length, 1);
+  assert.ok(plain[0].text.includes("Injected"));
+  assert.ok(plain[0].text.includes("<env>kept</env>"));
+});
+
+test("BunReplRuntime aligns with OpenCode 2.6: # Code Mode TS section, synchronous search() pagination, dot-namespace & loose routing, and structured output", { skip: !BUN_BIN }, async () => {
+  assert.equal(normalizeOptions({}, {}).inlineBudget, 0);
+  assert.equal(normalizeOptions({}, { inlineBudget: 0 }).inlineBudget, 0);
+
+  const dir = mkdtempSync(join(tmpdir(), "oc-repl-ns-"));
+  const catalog = buildReplToolCatalogSync(
+    [
+      {
+        id: "opencode_session_move",
+        name: "move",
+        description: "Move session to directory.",
+        input: {
+          type: "object",
+          properties: { directory: { type: "string", description: "Target directory", minLength: 1 } },
+          required: ["directory"],
+        },
+        output: {
+          type: "object",
+          properties: { movedTo: { type: "string" } },
+          required: ["movedTo"],
+        },
+        options: { namespace: "opencode.session", codemode: { pinned: true, description: "Move current session." } },
+        async execute(args, ctx) {
+          return { output: { movedTo: args.directory, cm: Boolean(ctx?.codemode) }, content: "ignored-human-text" };
+        },
+      },
+      {
+        id: "opencode_models",
+        name: "models",
+        description: "List available models.",
+        input: { type: "object", properties: {} },
+        options: { namespace: "opencode", codemode: true },
+        async execute() {
+          return { output: { models: ["m1"] } };
+        },
+      },
+      {
+        id: "demo_vault_lookup_code",
+        name: "lookup_code",
+        description: "Look up a vault code.",
+        input: {
+          type: "object",
+          properties: { key: { type: "string", description: "Vault key" } },
+          required: ["key"],
+        },
+        options: { namespace: "demo_vault", codemode: true },
+        async execute(args) {
+          return { output: "vault:" + args.key, content: [{ type: "text", text: "text-fallback" }] };
+        },
+      },
+      {
+        id: "classify",
+        name: "classify",
+        description: "Fast classifier.\nExtra details.",
+        input: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+        options: { codemode: true },
+        async execute() {
+          return { output: { ok: true } };
+        },
+      },
+    ],
+    { mode: "only", inlineBudget: 0 },
+  );
+
+  const section = catalog.renderCodeModeSection(new Map([["opencode", "Manage OpenCode sessions."]]));
+  assert.match(section, /^# Code Mode/);
+  assert.match(section, /- search\(query: string \| \{/);
+  assert.ok(section.includes("Other tools (look up the signature with `search(...)` before calling):"));
+  assert.match(section, /- tools\.classify \/\/ Fast classifier\./);
+  assert.match(section, /## Namespaces/);
+  assert.match(section, /- demo_vault$/m);
+  assert.match(section, /- opencode \/\/ Manage OpenCode sessions\. \(more: search\)/);
+  assert.match(section, /  - tools\.opencode\.session\.move\(\{/);
+  assert.match(section, /Target directory @minLength 1/);
+  assert.match(section, /Promise<\{\n    movedTo: string,\n  \}> \/\/ Move current session\./);
+  assert.doesNotMatch(section, /lookup_code/, "unpinned MCP tool signature must not be inlined");
+
+  const runtime = new BunReplRuntime({ cwd: dir, bunBin: BUN_BIN, outputDir: join(dir, "out") });
+  try {
+    const bridge = createReplToolBridge(catalog, { sessionID: "ses_ns" });
+    const res = await runtime.execute(
+      [
+        'const dotMove = await tools.opencode.session.move({ directory: "/tmp/wt" });',
+        'const flatMove = await tools.opencode_session_move({ directory: "/tmp/wt2" });',
+        'const dotVault = await tools.demo_vault.lookup_code({ key: "k1" });',
+        'const looseVault = await tools.demoVault.lookupCode({ key: "k2" });',
+        'const nsKeys = Object.keys(tools.demo_vault);',
+        'const page1 = search({ namespace: "opencode", limit: 1 });',
+        'const page2 = await search({ namespace: "opencode", limit: 1, offset: page1.next.offset });',
+        'const foundVault = search({ query: "vault", namespace: "demo_vault" });',
+        'let nsCallErr = "";',
+        'try { await tools.demo_vault(); } catch (e) { nsCallErr = e.message; }',
+        'console.log(JSON.stringify({ dotMove, flatMove, dotVault, looseVault, nsKeys, page1, page2, foundVault, nsCallErr }));',
+      ].join("\n"),
+      { toolBridge: bridge },
+    );
+
+    assert.equal(res.isError, false, String(res.content));
+    const parsed = JSON.parse(res.content);
+    assert.deepEqual(parsed.dotMove, { movedTo: "/tmp/wt", cm: true });
+    assert.deepEqual(parsed.flatMove, { movedTo: "/tmp/wt2", cm: true });
+    assert.equal(parsed.dotVault, "vault:k1");
+    assert.equal(parsed.looseVault, "vault:k2");
+    assert.deepEqual(parsed.nsKeys, ["lookup_code"]);
+    assert.equal(parsed.page1.items.length, 1);
+    assert.equal(parsed.page1.remaining, 1);
+    assert.deepEqual(parsed.page1.next, { offset: 1 });
+    assert.equal(parsed.page2.items.length, 1);
+    assert.equal(parsed.page2.remaining, 0);
+    assert.equal(parsed.page2.next, null);
+    assert.equal(parsed.foundVault.items[0]?.path, "tools.demo_vault.lookup_code");
+    assert.match(parsed.foundVault.items[0]?.signature ?? "", /Vault key/);
+    assert.match(parsed.nsCallErr, /is a namespace, not a tool/);
+  } finally {
+    await runtime.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("search() aligns with OpenCode 2.6 BM25F ranking, stemming, prefix, CJK segmentation, exact path lookup, and tools.search alias", { skip: !BUN_BIN }, async () => {
+  const catalog = buildReplToolCatalogSync(
+    [
+      {
+        id: "admin_list_users",
+        name: "list_users",
+        description: "List user accounts.",
+        input: { type: "object", properties: { role: { type: "string" } } },
+        options: { namespace: "admin", codemode: true },
+        async execute() { return { output: [] }; },
+      },
+      {
+        id: "admin_list_user_groups",
+        name: "list_user_groups",
+        description: "List user group memberships.",
+        input: { type: "object", properties: { userId: { type: "string" } } },
+        options: { namespace: "admin", codemode: true },
+        async execute() { return { output: [] }; },
+      },
+      {
+        id: "ops_cron_job",
+        name: "CronJob",
+        description: "Schedule recurring jobs and check statuses.",
+        input: { type: "object", properties: { policyId: { type: "string" }, terminalMode: { type: "boolean" } } },
+        options: { namespace: "ops", codemode: true },
+        async execute() { return { output: { ok: true } }; },
+      },
+      {
+        id: "notes_cjk",
+        name: "find_notes",
+        description: "搜索记录与归档笔记",
+        input: { type: "object", properties: { keyword: { type: "string" } } },
+        options: { namespace: "notes", codemode: true },
+        async execute() { return { output: [] }; },
+      },
+      {
+        id: "billing_invoice",
+        name: "get_invoice",
+        description: "Fetch billing detail.",
+        input: { type: "object", properties: { invoiceNumber: { type: "string" } } },
+        options: { namespace: "billing", codemode: true },
+        async execute() { return { output: {} }; },
+      },
+    ],
+    {
+      mode: "only",
+      namespaceDescriptions: new Map([
+        ["billing", "Subscription payments and ledger reconciliation."],
+      ]),
+    },
+  );
+
+  const state = buildCatalogState(catalog.toolIdentifiers, catalog.childEntries);
+
+  // 1. Brevity boost + BM25F: "users" ranks shorter tool name list_users ahead of list_user_groups.
+  const usersRes = runCatalogSearch(state, "users");
+  assert.deepEqual(
+    usersRes.items.map((item) => item.path),
+    ["tools.admin.list_users", "tools.admin.list_user_groups"],
+  );
+
+  // 2. Plural stemming + camelCase whole-word + 4+ letter prefix matching + parameter name indexing.
+  assert.equal(runCatalogSearch(state, "status").items[0]?.path, "tools.ops.CronJob");
+  assert.equal(runCatalogSearch(state, "cronjob").items[0]?.path, "tools.ops.CronJob");
+  assert.equal(runCatalogSearch(state, "policies").items[0]?.path, "tools.ops.CronJob");
+  assert.equal(runCatalogSearch(state, "term").items[0]?.path, "tools.ops.CronJob");
+  assert.equal(runCatalogSearch(state, "ter").items.length, 0, "3-letter prefix must not prefix-match");
+
+  // 3. Namespace description indexing (weight 0.4).
+  assert.equal(runCatalogSearch(state, "reconciliation").items[0]?.path, "tools.billing.get_invoice");
+
+  // 4. Non-ASCII / CJK word segmentation.
+  assert.equal(runCatalogSearch(state, "搜索记录").items[0]?.path, "tools.notes.find_notes");
+
+  // 5. Exact path lookup (both bare path and tools.* expression) returns single exact match.
+  const exactBare = runCatalogSearch(state, "admin.list_user_groups");
+  assert.deepEqual(exactBare.items.map((item) => item.path), ["tools.admin.list_user_groups"]);
+  assert.equal(exactBare.remaining, 0);
+  assert.equal(exactBare.next, null);
+  const exactExpr = runCatalogSearch(state, "tools.admin.list_users");
+  assert.deepEqual(exactExpr.items.map((item) => item.path), ["tools.admin.list_users"]);
+
+  // 6. Namespace "tools" and "tools.<ns>" prefix normalization.
+  assert.equal(runCatalogSearch(state, { namespace: "tools" }).items.length, 5);
+  assert.deepEqual(
+    runCatalogSearch(state, { namespace: "tools.admin" }).items.map((item) => item.path),
+    ["tools.admin.list_user_groups", "tools.admin.list_users"],
+  );
+
+  // 7. Runtime tools.search(...) alias works when no tool is named "search".
+  const dir = mkdtempSync(join(tmpdir(), "oc-repl-search-"));
+  const runtime = new BunReplRuntime({ cwd: dir, bunBin: BUN_BIN, outputDir: join(dir, "out") });
+  try {
+    const bridge = createReplToolBridge(catalog, { sessionID: "ses_search" });
+    const res = await runtime.execute(
+      `
+      const viaGlobal = search("reconciliation");
+      const viaTools = await tools.search("users");
+      console.log(JSON.stringify({ g0: viaGlobal.items[0]?.path, t0: viaTools.items[0]?.path }));
+      `,
+      { toolBridge: bridge },
+    );
+    assert.equal(res.isError, false, String(res.content));
+    const parsed = JSON.parse(res.content);
+    assert.equal(parsed.g0, "tools.billing.get_invoice");
+    assert.equal(parsed.t0, "tools.admin.list_users");
+  } finally {
+    await runtime.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("renderCodeModeSection honors inlineBudget > 0 for unpinned codemode tools and omits direct top-level tools from ## Tools", () => {
+  const tools = [
+    {
+      id: "read",
+      name: "read",
+      description: "Read a workspace file.",
+      input: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+      isDirectTopLevel: true,
+      async execute() { return { output: { type: "text", content: "" } }; },
+    },
+    {
+      id: "question",
+      name: "question",
+      description: "Ask the user a question.",
+      input: { type: "object", properties: { prompt: { type: "string" } }, required: ["prompt"] },
+      isDirectTopLevel: true,
+      async execute() { return { output: "" }; },
+    },
+    {
+      id: "classify",
+      name: "classify",
+      description: "Fast classifier.",
+      input: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+      options: { codemode: true },
+      async execute() { return { output: {} }; },
+    },
+    {
+      id: "acme_lookup",
+      name: "lookup",
+      description: "Look up an acme record.",
+      input: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+      options: { namespace: "acme", codemode: true },
+      async execute() { return { output: {} }; },
+    },
+    {
+      id: "acme_huge",
+      name: "huge",
+      description: "A".repeat(800),
+      input: { type: "object", properties: { payload: { type: "string" } }, required: ["payload"] },
+      options: { namespace: "acme", codemode: true },
+      async execute() { return { output: {} }; },
+    },
+  ];
+
+  // inlineBudget = 0: direct tools appear only in the intro line, unpinned tools stay unlisted.
+  const zeroCatalog = buildReplToolCatalogSync(tools, { mode: "only", inlineBudget: 0 });
+  const zeroSection = zeroCatalog.renderCodeModeSection();
+  assert.ok(zeroSection.includes("Your direct tools (question, read) remain normal tool calls"));
+  assert.doesNotMatch(zeroSection, /- tools\.read\(/);
+  assert.doesNotMatch(zeroSection, /- tools\.question\(/);
+  assert.ok(zeroSection.includes("Other tools (look up the signature with `search(...)` before calling):"));
+  assert.match(zeroSection, /- tools\.classify \/\/ Fast classifier\./);
+  assert.match(zeroSection, /- acme$/m);
+  assert.doesNotMatch(zeroSection, /tools\.acme\.lookup\(/);
+
+  // inlineBudget = 120: fits classify + acme.lookup, skips oversized acme.huge -> acme shows (more: search).
+  const budgetedCatalog = buildReplToolCatalogSync(tools, { mode: "only", inlineBudget: 120 });
+  const budgetedSection = budgetedCatalog.renderCodeModeSection();
+  assert.match(budgetedSection, /- tools\.classify\(\{/);
+  assert.ok(!budgetedSection.includes("Other tools (look up the signature"));
+  assert.match(budgetedSection, /- acme \(more: search\)/);
+  assert.match(budgetedSection, /  - tools\.acme\.lookup\(\{/);
+  assert.doesNotMatch(budgetedSection, /tools\.acme\.huge\(/);
 });

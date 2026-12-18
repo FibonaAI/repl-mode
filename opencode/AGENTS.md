@@ -8,21 +8,25 @@ Package-specific guidance for `opencode/`. See root `AGENTS.md` for the shared c
 
 ## Layout
 
-- `index.mjs` / `src/index.mjs` — Plugin entry (`createReplModePlugin`): option normalization, tool folding per mode (`PURE_EXCLUDED_BUILTIN_TOOLS` = `read`, `edit`, `patch`, `write`, `shell`, `grep`, `glob`), `codemode` registration through `ctx.tool.transform`, removal of built-in `execute` and the `# Code Mode` system block in the `context` hook, reset and compaction notices.
+- `index.mjs` / `src/index.mjs` — Plugin entry (`createReplModePlugin`): option normalization, tool folding per mode (`PURE_EXCLUDED_BUILTIN_TOOLS` = `read`, `edit`, `patch`, `write`, `shell`, `grep`, `glob`), fixed-description `codemode` registration through `ctx.tool.transform`, in-place `core/codemode` replacement in `input.system` (`replaceBuiltInCodeModeInSystem`, preserving sibling `core/skill-guidance` / `core/instructions` / `core/date` / `core/environment` blocks), nested media attachment forwarding, reset and compaction notices.
 - `src/prompt.mjs` — Prompt copy mirroring `pi/src/prompt.ts`.
-- `src/bridge.mjs` — Tool catalog (Effect Schema → JSON Schema), inline catalog budgeting (`DEFAULT_INLINE_BUDGET = 3000`), `tools.*` bridge and discovery helpers.
+- `src/declarations.mjs` — OpenCode 2.6-aligned TypeScript signature renderer (JSDoc comments, constraint tags, `Promise<Output>`) and `# Code Mode` system section builder (`## Tools`, `Other tools`, `## Namespaces`).
+- `src/bridge.mjs` — Tool catalog (Effect Schema / JSON Schema, `options.codemode` object metadata, `DEFAULT_INLINE_BUDGET = 0`), `tools.*` bridge returning structured `result.output` and enforcing third-party plugin permissions.
 - `src/bun-repl.mjs` — Parent-side `BunReplRuntime`: spawn, IPC, busy guard, cancel-then-kill interrupts, memory resets, output spilling.
 - `src/bun-repl-child.mjs` — Child running `node:repl` under Bun, with the `_handleError` hook (Bun routes cell errors there without calling the eval callback) and IPC `cancel`.
+- `src/tools-proxy.mjs` — Child-side guarded `tools` / dot-namespace proxy (flat, `tools.<ns>.<name>`, unambiguous loose case/punctuation routing, `tools.search` alias) and OpenCode 2.6-aligned synchronous BM25F `search(...)` global.
 - `src/images.mjs` — Image capture validation and multimodal result formatting.
 - `src/repl-memory.mjs` — Child RSS limit config and external sampler.
 - `tests/bun-repl.test.mjs` — Runtime unit tests.
-- `tests/plugin.test.mjs` — End-to-end tests that run a real OpenCode binary against a mock Responses server.
+- `tests/plugin.test.mjs` + `tests/fixtures/mock-mcp-server.mjs` — End-to-end tests that run a real OpenCode binary (2.4+ / 2.6+) with stdio MCP servers, permission rules, and experimental flags against a mock Responses server.
+- `scripts/smoke-live.mjs` — Opt-in automated live-API smoke runner (`npm --prefix opencode run test:smoke`).
 
 ## Commands
 
 | Action | Command |
 |---|---|
 | Run OpenCode tests | `OPENCODE_BIN=/path/to/opencode npm --prefix opencode test` (end-to-end tests skip without an OpenCode v2 binary) |
+| Run live API smoke | `npm --prefix opencode run test:smoke -- --model <provider/id> --parallel` |
 | Inspect npm tarball | `npm --prefix opencode pack --dry-run` |
 
 ## Invariants & gotchas
@@ -33,6 +37,8 @@ Package-specific guidance for `opencode/`. See root `AGENTS.md` for the shared c
 4. Bun ignores `breakEvalOnSigint` / `vm` `breakOnSigint` (SIGINT kills the process), so interrupts send IPC `cancel` and fall back to `SIGKILL` after a grace period; a blocked synchronous cell therefore resets the REPL.
 5. Bun's idle RSS depends on the working directory's ancestors (a REPL started under a large temp directory can idle above 200 MiB on macOS). The memory sampler starts only after the child reports `ready`, and tests size their limits from a measured idle baseline.
 6. `$REPL_ENV` stays off unless `allowPackageInstall` is set.
+7. Never splice an entire `input.system` part when replacing built-in Code Mode: OpenCode bundles `core/codemode` together with `core/skill-guidance`, `core/instructions` (`AGENTS.md`), `core/date`, and `core/environment` in `part.metadata.experimental.instructions`. Use `replaceBuiltInCodeModeInSystem()`.
+8. Enforce `ctx.permission.assert` before executing bridged third-party plugin tools, while leaving built-in tools and MCP tools to their own fine-grained self-assertions so path-scoped rules (e.g. `edit` on `src/**`) still work.
 
 ## Coding & Testing Conventions
 

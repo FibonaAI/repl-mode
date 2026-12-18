@@ -21,7 +21,7 @@ import { resolveMaxMemoryMiB } from "./repl-memory.mjs";
 
 export { CODEMODE_TOOL_NAME };
 export const REPL_DATA_DIR_NAME = "opencode-repl-mode";
-export const DEFAULT_INLINE_BUDGET = 3_000;
+export const DEFAULT_INLINE_BUDGET = 0;
 
 /** OpenCode built-in file/shell tools removed in `mode: "pure"` (MCP, web, and plugin tools remain in `tools.*`). */
 export const PURE_EXCLUDED_BUILTIN_TOOLS = new Set(["read", "edit", "patch", "write", "shell", "grep", "glob"]);
@@ -62,7 +62,10 @@ export function normalizeOptions(defaults = {}, runtimeOptions = {}) {
   const defaultTimeout =
     Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? parsedTimeout : DEFAULT_CELL_TIMEOUT_SECONDS;
   const parsedBudget = Number(merged.inlineBudget);
-  const inlineBudget = Number.isFinite(parsedBudget) && parsedBudget > 0 ? parsedBudget : DEFAULT_INLINE_BUDGET;
+  const inlineBudget =
+    merged.inlineBudget !== undefined && merged.inlineBudget !== null && Number.isFinite(parsedBudget) && parsedBudget >= 0
+      ? parsedBudget
+      : DEFAULT_INLINE_BUDGET;
   const envDir = allowPackageInstall
     ? (typeof merged.envDir === "string" && merged.envDir.trim()
         ? resolve(merged.envDir.trim())
@@ -100,12 +103,110 @@ export function normalizeOptions(defaults = {}, runtimeOptions = {}) {
   };
 }
 
-function isBuiltInCodeModeSystemPart(part) {
-  const text = typeof part?.text === "string" ? part.text : "";
+function isBuiltInCodeModeText(text) {
   return (
-    text.startsWith("# Code Mode\n") ||
-    text.startsWith("No Code Mode tools are currently available.")
+    typeof text === "string" &&
+    (text.startsWith("# Code Mode\n") ||
+      text === "# Code Mode" ||
+      text.startsWith("No Code Mode tools are currently available."))
   );
+}
+
+export function extractNamespaceDescriptions(codeModeText) {
+  const map = new Map();
+  if (typeof codeModeText !== "string" || !codeModeText) return map;
+  for (const line of codeModeText.split("\n")) {
+    const match = line.match(/^- ([A-Za-z0-9_.-]+)(?: \([^)]+\))? \/\/ (.+)$/);
+    if (!match || match[1].startsWith("tools.")) continue;
+    const desc = match[2].replace(/\s*\(more: search\)\s*$/, "").trim();
+    if (desc) map.set(match[1], desc);
+  }
+  return map;
+}
+
+/**
+ * Replace OpenCode's built-in `core/codemode` instructions in `input.system` with the REPL's
+ * `# Code Mode` catalog section while preserving sibling instruction blocks bundled into the same
+ * SystemPart (`core/skill-guidance`, `core/instructions` / AGENTS.md, `core/date`, `core/environment`,
+ * and `core/temp-dir`). When `renderSection` returns empty text, `core/codemode` is removed.
+ */
+export function replaceBuiltInCodeModeInSystem(system, renderSection) {
+  if (!Array.isArray(system)) return;
+  const resolveSection = (rawCodeModeText) => {
+    if (typeof renderSection === "function") {
+      return renderSection(extractNamespaceDescriptions(rawCodeModeText)) || "";
+    }
+    return typeof renderSection === "string" ? renderSection : "";
+  };
+
+  let replaced = false;
+  for (let i = system.length - 1; i >= 0; i -= 1) {
+    const part = system[i];
+    if (!part || typeof part !== "object") continue;
+
+    const instructions = part.metadata?.experimental?.instructions;
+    if (Array.isArray(instructions) && instructions.length > 0) {
+      const idx = instructions.findIndex(
+        (entry) => entry && (entry.key === "core/codemode" || isBuiltInCodeModeText(entry.text)),
+      );
+      if (idx !== -1) {
+        const nextText = replaced ? "" : resolveSection(instructions[idx].text);
+        replaced = true;
+        const nextInstructions = [];
+        for (let j = 0; j < instructions.length; j += 1) {
+          const entry = instructions[j];
+          if (!entry) continue;
+          if (entry.key === "core/codemode" || isBuiltInCodeModeText(entry.text)) {
+            if (j === idx && nextText) {
+              nextInstructions.push({ ...entry, key: "core/codemode", text: nextText });
+            }
+          } else {
+            nextInstructions.push(entry);
+          }
+        }
+        if (nextInstructions.length === 0) {
+          system.splice(i, 1);
+        } else {
+          part.metadata.experimental.instructions = nextInstructions;
+          part.text = nextInstructions
+            .map((entry) => (typeof entry.text === "string" ? entry.text : ""))
+            .filter(Boolean)
+            .join("\n\n");
+        }
+        continue;
+      }
+    }
+
+    const text = typeof part.text === "string" ? part.text : "";
+    if (!isBuiltInCodeModeText(text)) continue;
+
+    const nextText = replaced ? "" : resolveSection(text);
+    replaced = true;
+
+    if (text.startsWith("No Code Mode tools are currently available.")) {
+      const rest = text.replace(/^No Code Mode tools are currently available\.[^\n]*(?:\n\n|\n|$)/, "");
+      const combined = [nextText, rest].filter((s) => s && s.trim()).join("\n\n");
+      if (combined) {
+        part.text = combined;
+      } else {
+        system.splice(i, 1);
+      }
+      continue;
+    }
+
+    if (nextText) {
+      part.text = nextText;
+    } else {
+      system.splice(i, 1);
+    }
+  }
+
+  if (!replaced) {
+    const fallbackSection = resolveSection("");
+    if (fallbackSection) {
+      system.push({ type: "text", text: fallbackSection });
+    }
+  }
 }
 
 function messageHasPriorReplActivity(messages) {
@@ -159,6 +260,8 @@ export function createReplModePlugin(defaultOptions = {}) {
 
       /** @type {Map<string, { runtime?: BunReplRuntime, hasExecuted: boolean, pendingResetReason?: string, injectedNotices: Array<{ beforeIndex: number, text: string }> }>} */
       const sessions = new Map();
+      let latestCatalog = null;
+      let latestNamespaceDescriptions = new Map();
 
       function getSessionState(sessionId) {
         const key = String(sessionId || "default");
@@ -225,10 +328,11 @@ export function createReplModePlugin(defaultOptions = {}) {
           inlineBudget: opts.inlineBudget,
           mode: opts.mode,
         });
+        latestCatalog = catalog;
 
         editor.add({
           name: CODEMODE_TOOL_NAME,
-          description: buildCodemodeDescription(catalog.nestedCatalogSection, {
+          description: buildCodemodeDescription("", {
             hasCallableTools: catalog.entries.length > 0,
           }),
           input: {
@@ -291,6 +395,7 @@ export function createReplModePlugin(defaultOptions = {}) {
               };
             }
             const calls = [];
+            const attachments = [];
             const cellController = new AbortController();
             const onOuterAbort = () => cellController.abort();
             if (toolCtx?.signal) {
@@ -301,6 +406,10 @@ export function createReplModePlugin(defaultOptions = {}) {
             const bridge = createReplToolBridge(catalog, toolCtx, {
               signal: cellController.signal,
               calls,
+              attachments,
+              permissionAssert: typeof ctx?.permission?.assert === "function" ? ctx.permission.assert : undefined,
+              listMcpServers: typeof ctx?.mcp?.list === "function" ? ctx.mcp.list : undefined,
+              namespaceDescriptions: latestNamespaceDescriptions,
             });
 
             state.hasExecuted = true;
@@ -315,8 +424,19 @@ export function createReplModePlugin(defaultOptions = {}) {
                 calls,
               });
               const details = result.details || {};
+              let finalContent = result.content;
+              if (attachments.length > 0) {
+                if (Array.isArray(finalContent)) {
+                  finalContent = [...finalContent, ...attachments];
+                } else {
+                  finalContent = [
+                    ...(typeof finalContent === "string" && finalContent ? [{ type: "text", text: finalContent }] : []),
+                    ...attachments,
+                  ];
+                }
+              }
               return {
-                content: result.content,
+                content: finalContent,
                 metadata: {
                   title: details.timedOut
                     ? `${CODEMODE_TOOL_NAME} (timed out)`
@@ -354,11 +474,10 @@ export function createReplModePlugin(defaultOptions = {}) {
           delete input.tools.execute;
         }
         if (Array.isArray(input.system)) {
-          for (let i = input.system.length - 1; i >= 0; i -= 1) {
-            if (isBuiltInCodeModeSystemPart(input.system[i])) {
-              input.system.splice(i, 1);
-            }
-          }
+          replaceBuiltInCodeModeInSystem(input.system, (nsDescs) => {
+            if (nsDescs && nsDescs.size > 0) latestNamespaceDescriptions = new Map(nsDescs);
+            return latestCatalog ? latestCatalog.renderCodeModeSection(nsDescs) : "";
+          });
           input.system.push({
             type: "text",
             text: buildReplSystemPrompt({

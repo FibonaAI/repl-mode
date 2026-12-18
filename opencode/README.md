@@ -11,7 +11,7 @@ The OpenCode v2 plugin for [REPL Mode](https://github.com/FibonaAI/repl-mode), r
   - `on`: Keep direct tools and add `codemode`.
   - `only`: Hide direct tools and call them via `tools.*` inside `codemode`.
   - `pure` *(default)*: Like `only`, without OpenCode's built-in file/shell tools (`read`, `edit`, `patch`, `write`, `shell`, `grep`, `glob`); use Bun and Node.js APIs directly.
-- **Images, MCP & plugin tools**: `image()`, MCP, web, skill, subagent, and other plugin tools are available inside `codemode`.
+- **Images, MCP & plugin tools**: `image()`, MCP, web, skill, subagent, and other plugin tools are available inside `codemode` via `tools.<name>(args)` or dot-namespace `tools.<namespace>.<name>(args)`, with unlisted namespaces surfaced automatically and OpenCode permission rules enforced.
 - **Optional `$REPL_ENV`**: Disabled by default; lets the REPL install packages without modifying project dependencies.
 
 ## Install
@@ -40,7 +40,7 @@ If other plugins register tools, list this plugin last so it can bridge their to
 |---|---|---|
 | `mode` | `"pure"` | Tool exposure: `on`, `only`, or `pure`. |
 | `toolProtocol` | `"json"` | `json` or `freeform` for `codemode` calls. |
-| `inlineBudget` | `3000` | Tokens for inline tool descriptions. |
+| `inlineBudget` | `0` | Estimated tokens for inlining additional unpinned codemode tools in `# Code Mode` (hidden direct tools and pinned tools are always inlined; other tools are discovered via `search(...)`). |
 | `defaultTimeout` | `300` | Seconds per cell. |
 | `maxMemoryMiB` | `512` | REPL memory limit in MiB. Exceeding it resets the REPL. |
 | `allowPackageInstall` | `false` | Allow package installs in `$REPL_ENV`. |

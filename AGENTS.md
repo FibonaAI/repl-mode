@@ -16,7 +16,7 @@ The packages never import each other at runtime and are published separately to 
 Both packages describe the same REPL environment. Keep these aligned when changing either side:
 
 - **Prompt**: `opencode/src/prompt.mjs` mirrors `pi/src/prompt.ts` with a single mode-independent prompt; only the runtime name (`Bun` vs `Node.js`), the package-install command, the notice prefix, and host-specific wording inside `TOOL_BRIDGE_LINES` (included iff callable tools exist) may differ. `tests/prompt-parity.test.mjs` enforces this—keep it passing whenever changing either prompt.
-- **Modes & defaults**: `on` / `only` / `pure` (default); `toolProtocol` `json` (default) / `freeform`; `defaultTimeout` 300 s; `maxMemoryMiB` 512; `allowPackageInstall` `false`. (`inlineBudget` is host-specific: `0` on Pi to match Pi 1.10, `3000` on OpenCode.)
+- **Modes & defaults**: `on` / `only` / `pure` (default); `toolProtocol` `json` (default) / `freeform`; `inlineBudget` `0` (hidden direct & pinned tools are always force-inlined); `defaultTimeout` 300 s; `maxMemoryMiB` 512; `allowPackageInstall` `false`.
 - **Memory limit**: only the REPL child's RSS counts. Sample it from outside the child (`repl-memory.*`) and on each cell completion; on violation kill the child, report `REPL memory limit exceeded (N MiB RSS, limit L MiB)` with the reset note, and start a fresh REPL lazily. A reset between calls is returned instead of running the next cell.
 - **Timeouts & aborts**: interrupt the current cell and keep REPL state when possible; reset only when the child cannot be interrupted.
 - **No micro-hacks**: do not add runtime micro-hacks or step-by-step model instructions; state factually what the environment is.
@@ -37,4 +37,5 @@ Both packages describe the same REPL environment. Keep these aligned when changi
 | Pi tests | `npm --prefix pi test` (set `PI_NODE_MODULES` if Pi is not found) |
 | OpenCode tests | `OPENCODE_BIN=/path/to/opencode npm --prefix opencode test` |
 | Pi live API smoke | `npm run test:smoke:pi` (real LLM API; pass `-- --model <id> --parallel`) |
+| OpenCode live API smoke | `npm run test:smoke:opencode` (real LLM API; pass `-- --model <provider/id> --parallel`) |
 | Smoke-test Pi loading | `pi -e ./pi --help` and `pi -e . --help` |
