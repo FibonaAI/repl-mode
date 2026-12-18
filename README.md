@@ -16,6 +16,14 @@ Pi (1.6+):
 pi install npm:pi-repl-mode
 ```
 
+To silence the startup warning, disable built-in `codemode` in `pi config` or add to `~/.pi/agent/settings.json`:
+
+```json
+{
+  "extensions": ["-builtin:codemode"]
+}
+```
+
 Settings: [Pi](pi/README.md)
 
 OpenCode (2.4+):
