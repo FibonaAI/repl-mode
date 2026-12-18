@@ -22,7 +22,13 @@ Requires Pi `1.6.0+` and Node.js `22.19.0+`.
 pi install npm:pi-repl-mode
 ```
 
-Active by default once loaded (pass `--exclude-tools codemode` to disable for a session). To silence the startup notice about replacing `builtin:codemode`, disable `codemode` under **Built-in extensions** in `pi config`.
+To silence the startup warning, disable built-in `codemode` in `pi config` or add to `~/.pi/agent/settings.json`:
+
+```json
+{
+  "extensions": ["-builtin:codemode"]
+}
+```
 
 ## Configuration
 

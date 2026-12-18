@@ -22,7 +22,13 @@
 pi install npm:pi-repl-mode
 ```
 
-加载后默认启用（如需在某次会话里停用，传 `--exclude-tools codemode`）。如果不想看到启动时“替换了 `builtin:codemode`”的提示，在 `pi config` 的 **Built-in extensions** 里关闭 `codemode`。
+消除启动告警可在 `pi config` 关闭内置 `codemode`，或在 `~/.pi/agent/settings.json` 中添加：
+
+```json
+{
+  "extensions": ["-builtin:codemode"]
+}
+```
 
 ## 配置
 

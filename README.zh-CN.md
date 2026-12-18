@@ -16,6 +16,14 @@ Pi（1.6+）：
 pi install npm:pi-repl-mode
 ```
 
+消除启动告警可在 `pi config` 关闭内置 `codemode`，或在 `~/.pi/agent/settings.json` 中添加：
+
+```json
+{
+  "extensions": ["-builtin:codemode"]
+}
+```
+
 设置项见 [Pi](pi/README.zh-CN.md)
 
 OpenCode（2.4+）：
