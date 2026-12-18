@@ -55,7 +55,7 @@ Works out of the box (`mode: "pure"`). Optional settings live under `replMode` i
 | `image(input)` *(REPL global)* | - | `codemode` only | `codemode` only | `codemode` only |
 
 Inside `codemode`, Pi built-in, MCP, and extension tools are called via `tools.<name>(args)`, while `image(input)` is a REPL global.  
-¹ `deferred` tools are discovered via `searchTools()` / `describeTool()` inside `codemode` (and can also be loaded for direct calls in `on` if Pi's `tool_search` is active).
+¹ `deferred` tools have their namespaces listed in the `<codemode>` prompt section and are inspected on demand via `api()` / `searchTools()` / `describeTool()` / `describeNamespace()` inside `codemode` (and can also be loaded for direct calls in `on` if Pi's `tool_search` is active).
 
 ### Settings (`replMode`)
 
@@ -63,7 +63,7 @@ Inside `codemode`, Pi built-in, MCP, and extension tools are called via `tools.<
 |---|---|---|
 | `mode` | `"pure"` | Tool exposure: `on`, `only`, or `pure`. |
 | `toolProtocol` | `"json"` | `json` or `freeform` for `codemode` calls. |
-| `inlineBudget` | `3000` | Tokens for inline tool descriptions. |
+| `inlineBudget` | `0` | Estimated tokens for inlining non-direct `codemode` tool declarations in `<codemode>` (active `direct` tools hidden in `only`/`pure` are always inlined). |
 | `defaultTimeout` | `300` | Seconds per cell. |
 | `maxMemoryMiB` | `512` | REPL memory limit in MiB. Exceeding it resets the REPL. |
 | `allowPackageInstall` | `false` | Allow package installs in `$REPL_ENV`. |

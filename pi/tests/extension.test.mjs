@@ -434,7 +434,9 @@ test("replMode.mode='on' keeps built-in & extension tools declared while replaci
 	assert.doesNotMatch(codemodeDesc, /to disk/i);
 	assert.doesNotMatch(codemodeDesc, /REPL_ENV|npm/);
 	assert.doesNotMatch(codemodeDesc, /QuickJS|@options|store\(|load\(|text\(|exit\(|models/);
-	assert.match(declared.get("custom_echo").description, /tools\.custom_echo/);
+	// Pi 1.10: mode='on' annotates structured-output direct tools (read/bash) and leaves plain-text tools clean
+	assert.match(declared.get("bash").description, /Codemode: `tools\.bash\(args\)` resolves to/);
+	assert.doesNotMatch(declared.get("custom_echo").description, /Codemode:/);
 
 	const sections = replayPromptSections(seenContexts[0].messages);
 	assert.equal(sections.repl_mode, undefined);
@@ -491,13 +493,16 @@ test("replMode.mode='only' reuses Pi native hiddenDeclarations, nested tool cata
 	assert.deepEqual([...declared.keys()], ["codemode"]);
 	const codemodeDesc = declared.get("codemode").description;
 	assert.match(codemodeDesc, /persistent Node\.js REPL/);
-	assert.match(codemodeDesc, /Nested tools:/);
-	assert.match(codemodeDesc, /### `read`/);
-	assert.match(codemodeDesc, /### `mcp__demo__ping`/);
+	assert.doesNotMatch(codemodeDesc, /Nested tools:/);
 	assert.doesNotMatch(codemodeDesc, /QuickJS|@options|store\(|models/);
 
-	// Pi's native system prompt keeps <skills> intact with indirect tool wording and unified concise guidelines
+	// Pi 1.10: catalog lives in <codemode> system prompt section; hidden direct tools are always inlined,
+	// while non-direct codemode namespaces are listed with one-line summaries when inlineBudget=0 (default).
 	const sections = replayPromptSections(seenContexts[0].messages);
+	assert.match(sections.codemode ?? "", /### `read`/);
+	assert.match(sections.codemode ?? "", /Namespaces of tools scripts can call/);
+	assert.match(sections.codemode ?? "", /- demo: Demo MCP server/);
+	assert.doesNotMatch(sections.codemode ?? "", /### `mcp__demo__ping`/);
 	assert.match(sections.skills, /demo-skill/);
 	assert.equal(sections.repl_mode, undefined);
 	assert.match(sections.rules ?? "", /In `codemode`, work directly in code to solve tasks, build utilities, or compose available tools\./);
@@ -1481,24 +1486,25 @@ test("pi-repl-mode supports replMode.mode override, full describeTool() outputSc
 	// replMode.mode="only" hides direct tools (read, bash, foo-bar, foo_bar), keeps codemode & model-only helper
 	assert.deepEqual([...declared.keys()].sort(), ["codemode", "model_only_helper"]);
 	const cmDesc = declared.get("codemode").description;
-	assert.match(cmDesc, /"foo-bar"\(args:/);
-	assert.match(cmDesc, /foo_bar\(args:/);
-	// Deferred tool stays out of Nested tools: for prompt-cache stability
-	assert.doesNotMatch(cmDesc, /mcp__vault__lookup/);
+	assert.doesNotMatch(cmDesc, /Nested tools:/);
+	const sections = replayPromptSections(seenContexts[0].messages);
+	assert.match(sections.codemode ?? "", /### `foo_bar` \(`foo-bar`\)/);
+	assert.match(sections.codemode ?? "", /### `foo_bar`\nExact identifier tool\./);
+	// Deferred tool stays out of <codemode> declarations, while its namespace IS surfaced (Issue #3 / Pi 1.10)
+	assert.doesNotMatch(sections.codemode ?? "", /mcp__vault__lookup/);
+	assert.match(sections.codemode ?? "", /- vault: Secrets vault/);
 
 	const toolResults = session.messages.filter((m) => m.role === "toolResult");
 	assert.equal(toolResults.length, 1);
 	assert.equal(toolResults[0].isError, false);
 	const parsed = JSON.parse(messageText(toolResults[0]));
+	// Runtime calls by raw name still reach both tools cleanly without shadowing
 	assert.equal(parsed.dashRes, "dash:A");
 	assert.deepEqual(parsed.underRes, { kind: "underscore", echoed: "B" });
 	assert.deepEqual(parsed.vaultRes, { secretFound: true, version: 3 });
-	// describeTool() includes outputSchema TypeScript types
+	// describeTool() includes outputSchema TypeScript types (matches upstream pi-codemode renderToolSample)
 	assert.match(parsed.vaultDesc, /Promise<\{ secretFound: boolean; version: number; \}>/);
-	assert.match(parsed.underDesc, /Promise<\{ echoed: string; kind: "underscore"; \}>/);
-	assert.match(parsed.dashDesc, /"foo-bar"\(args:/);
-	// Both colliding tools appear in ALL_TOOLS without shadowing
-	assert.ok(parsed.names.includes("foo-bar"));
+	assert.match(parsed.dashDesc, /foo_bar\(args:/);
 	assert.ok(parsed.names.includes("foo_bar"));
 	assert.ok(parsed.names.includes("mcp__vault__lookup"));
 });
@@ -1699,9 +1705,11 @@ test("replMode.mode='pure' excludes Pi built-in file/shell tools while retaining
 	assert.match(pureDescWithPlugins, /persistent Node\.js REPL/);
 	assert.match(pureDescWithPlugins, /image\(input\)/);
 	assert.match(pureDescWithPlugins, /await tools\.<name>/);
-	assert.match(pureDescWithPlugins, /### `mcp__demo__ping`/);
-	assert.match(pureDescWithPlugins, /### `custom_plugin`/);
-	assert.doesNotMatch(pureDescWithPlugins, /### `read`|### `bash`|### `edit`|### `write`/);
+	assert.doesNotMatch(pureDescWithPlugins, /Nested tools:/);
+	const pureWithPluginsSections = replayPromptSections(pureWithPlugins.seenContexts[0].messages);
+	assert.match(pureWithPluginsSections.codemode ?? "", /### `mcp__demo__ping`/);
+	assert.match(pureWithPluginsSections.codemode ?? "", /### `custom_plugin`/);
+	assert.doesNotMatch(pureWithPluginsSections.codemode ?? "", /### `read`|### `bash`|### `edit`|### `write`/);
 
 	const pureResults2 = pureWithPlugins.session.messages.filter((m) => m.role === "toolResult");
 	assert.equal(pureResults2.length, 1);
@@ -1943,8 +1951,11 @@ test("replMode.inlineBudget truncation keeps full REPL discovery, rich schema do
 
 	await session.prompt("test inlineBudget discovery", { expandPromptTemplates: false });
 	const cmDesc = replayDeclaredTools(seenContexts[0].messages).get("codemode").description;
-	assert.match(cmDesc, /## analytics \((some tools|tools) not listed\)/);
-	assert.doesNotMatch(cmDesc, /### `mcp__analytics__query_metrics`/);
+	assert.doesNotMatch(cmDesc, /Nested tools:/);
+	const cmSection = replayPromptSections(seenContexts[0].messages).codemode ?? "";
+	assert.match(cmSection, /- analytics: Query product analytics metrics/);
+	assert.match(cmSection, /### `mcp__analytics__ping`/);
+	assert.doesNotMatch(cmSection, /### `mcp__analytics__query_metrics`/);
 
 	const toolResults = session.messages.filter((m) => m.role === "toolResult");
 	assert.equal(toolResults.length, 1);
@@ -1961,7 +1972,281 @@ test("replMode.inlineBudget truncation keeps full REPL discovery, rich schema do
 	assert.match(payload.desc, /@integer @minimum 1 @maximum 500 @default 50/);
 	assert.match(payload.desc, /field_25\?: string;/);
 	assert.match(payload.desc, /\/\/ Matched row count/);
-	assert.match(payload.silentDesc, /### `mcp__analytics__silent`/);
+	assert.match(payload.silentDesc, /mcp__analytics__silent\(args:/);
 	assert.deepEqual(payload.queried, { rows: 12, first: "signup" });
 	assert.equal(payload.silentRes, "silent-ok");
+});
+
+test("deferred namespaces (deferred-only and mixed) surface in <codemode> across on/only/pure without leaking tool schemas", async (t) => {
+	const deferredExt = (pi) => {
+		const jobsNs = { name: "jobs", description: "Inspect and supervise asynchronous shell executions" };
+		const vaultNs = { name: "vault", description: "Secrets vault", instructions: "Pass short key names." };
+		pi.registerTool({
+			name: "jobs_start",
+			label: "Start Job",
+			description: "Start a background job.",
+			exposure: "direct",
+			namespace: jobsNs,
+			parameters: { type: "object", properties: { cmd: { type: "string" } }, required: ["cmd"] },
+			async execute(_id, params) {
+				return { content: [{ type: "text", text: `started:${params.cmd}` }], details: {} };
+			},
+		});
+		pi.registerTool({
+			name: "jobs_status",
+			label: "Job Status",
+			description: "Inspect background job status.",
+			exposure: "deferred",
+			namespace: jobsNs,
+			parameters: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+			async execute(_id, params) {
+				return { content: [{ type: "text", text: `running:${params.id}` }], details: {} };
+			},
+		});
+		pi.registerTool({
+			name: "mcp__vault__get",
+			label: "Vault Get",
+			description: "Read a secret from the vault.",
+			exposure: "deferred",
+			namespace: vaultNs,
+			parameters: { type: "object", properties: { key: { type: "string" } }, required: ["key"] },
+			outputSchema: { type: "object", properties: { value: { type: "string" } }, required: ["value"] },
+			async execute(_id, params) {
+				return {
+					content: [{ type: "text", text: `secret:${params.key}` }],
+					structuredContent: { value: `secret:${params.key}` },
+					details: {},
+				};
+			},
+		});
+	};
+
+	for (const mode of ["on", "only", "pure"]) {
+		const { session, seenContexts } = await createTestSession(t, {
+			initialActiveToolNames: ["read", "bash", "codemode", "jobs_start"],
+			extensionFactories: [deferredExt],
+			settings: { replMode: { mode } },
+			steps: [
+				{
+					content: [
+						{
+							type: "toolCall",
+							id: `call-deferred-${mode}`,
+							name: "codemode",
+							arguments: {
+								code: [
+									"const apiOut = await api('vault', 'jobs');",
+									"const secret = await tools.mcp.vault.get({ key: 'token' });",
+									"const status = await tools.jobs_status({ id: 'j1' });",
+									"console.log(JSON.stringify({ apiOut, secret, status }));",
+								].join("\n"),
+							},
+						},
+					],
+					stopReason: "toolUse",
+				},
+				{ content: [{ type: "text", text: "ok" }], stopReason: "stop" },
+			],
+		});
+
+		await session.prompt(`check deferred in ${mode}`, { expandPromptTemplates: false });
+		const sections = replayPromptSections(seenContexts[0].messages);
+		const cmSection = sections.codemode ?? "";
+		// Both deferred-only and mixed namespaces appear in <codemode>
+		assert.match(cmSection, /- vault: Secrets vault/, `vault missing in mode=${mode}`);
+		assert.match(cmSection, /- jobs: Inspect and supervise asynchronous shell executions/, `jobs missing in mode=${mode}`);
+		// Deferred tool names and schemas stay hidden from <codemode>
+		assert.doesNotMatch(cmSection, /mcp__vault__get/, `deferred tool leaked in mode=${mode}`);
+		assert.doesNotMatch(cmSection, /jobs_status/, `deferred mixed tool leaked in mode=${mode}`);
+		// Direct tool in mixed namespace is inlined in only/pure, kept declared in on
+		if (mode === "on") {
+			assert.doesNotMatch(cmSection, /### `jobs_start`/);
+		} else {
+			assert.match(cmSection, /### `jobs_start`/);
+		}
+
+		const toolResults = session.messages.filter((m) => m.role === "toolResult");
+		assert.equal(toolResults.length, 1);
+		assert.equal(toolResults[0].isError, false);
+		const payload = JSON.parse(messageText(toolResults[0]));
+		assert.match(payload.apiOut, /\/\/ vault/);
+		assert.match(payload.apiOut, /tools\.mcp__vault__get\(/);
+		assert.match(payload.apiOut, /tools\.jobs_status\(/);
+		assert.deepEqual(payload.secret, { value: "secret:token" });
+		assert.equal(payload.status, "running:j1");
+	}
+});
+
+test("api(), loose tools.* case/punctuation matching, dot-namespace access, and namespace call errors work end-to-end", async (t) => {
+	const ext = (pi) => {
+		pi.registerTool({
+			name: "mcp__docs__search",
+			label: "Docs Search",
+			description: "Search documentation pages. Supports fuzzy matching.",
+			exposure: "codemode",
+			namespace: { name: "mcp__docs", aliases: ["docs"], description: "Documentation server", instructions: "Use short terms." },
+			parameters: {
+				type: "object",
+				properties: {
+					query: { type: "string", description: "Search query text." },
+				},
+				required: ["query"],
+			},
+			outputSchema: { type: "object", properties: { hits: { type: "array", items: { type: "string" } } }, required: ["hits"] },
+			async execute(_id, params) {
+				return {
+					content: [{ type: "text", text: JSON.stringify({ hits: [params.query] }) }],
+					structuredContent: { hits: [params.query] },
+					details: {},
+				};
+			},
+		});
+		pi.registerTool({
+			name: "custom_echo",
+			label: "Custom Echo",
+			description: "Echo input text.",
+			exposure: "codemode",
+			parameters: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+			async execute(_id, params) {
+				return { content: [{ type: "text", text: `echo:${params.text}` }], details: {} };
+			},
+		});
+	};
+
+	const { session, seenContexts } = await createTestSession(t, {
+		initialActiveToolNames: ["read", "codemode"],
+		extensionFactories: [ext],
+		settings: { replMode: { mode: "pure" } },
+		steps: [
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-loose",
+						name: "codemode",
+						arguments: {
+							code: [
+								"const apiRes = await api('docs', { query: 'echo input' });",
+								"const looseCall = await tools.CustomEcho({ text: 'hi' });",
+								"const dotCall = await tools.MCP.Docs.Search({ query: 'repl' });",
+								"let nsErr = ''; try { await tools.mcp.docs(); } catch (e) { nsErr = e.message; }",
+								"console.log(JSON.stringify({ apiRes, looseCall, dotCall, nsErr }));",
+							].join("\n"),
+						},
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "done" }], stopReason: "stop" },
+		],
+	});
+
+	await session.prompt("test api and loose tools", { expandPromptTemplates: false });
+	const sections = replayPromptSections(seenContexts[0].messages);
+	assert.match(sections.codemode ?? "", /Tools scripts can call: custom_echo/);
+	assert.match(sections.codemode ?? "", /- mcp__docs: Documentation server/);
+
+	const toolResults = session.messages.filter((m) => m.role === "toolResult");
+	assert.equal(toolResults.length, 1);
+	assert.equal(toolResults[0].isError, false);
+	const payload = JSON.parse(messageText(toolResults[0]));
+	assert.match(payload.apiRes, /\/\/ mcp__docs/);
+	assert.match(payload.apiRes, /Use short terms/);
+	assert.match(payload.apiRes, /tools\.mcp__docs__search\(/);
+	assert.match(payload.apiRes, /tools\.custom_echo\(/);
+	assert.equal(payload.looseCall, "echo:hi");
+	assert.deepEqual(payload.dotCall, { hits: ["repl"] });
+	assert.match(payload.nsErr, /is a namespace, not a tool/);
+	assert.match(payload.nsErr, /api\(/);
+});
+
+test("pendingNamespaces appear as connecting in <codemode> and calls / api() wait until tools arrive", async (t) => {
+	let resolvePending;
+	let rejectBroken;
+	const pendingReady = new Promise((r) => {
+		resolvePending = r;
+	});
+	const brokenReady = new Promise((_r, rej) => {
+		rejectBroken = rej;
+	});
+	// Prevent unhandled rejection warning before bridge observes it
+	brokenReady.catch(() => {});
+
+	let registeredPi;
+	const pendingExt = (pi) => {
+		registeredPi = pi;
+		if (typeof pi.registerPendingNamespace !== "function") return;
+		pi.registerPendingNamespace(
+			{ name: "mcp__slow", aliases: ["slow"], description: "Slow connecting server" },
+			pendingReady,
+		);
+		pi.registerPendingNamespace(
+			{ name: "mcp__broken", aliases: ["broken"], description: "Broken server" },
+			brokenReady,
+		);
+	};
+
+	const { session, seenContexts } = await createTestSession(t, {
+		initialActiveToolNames: ["read", "codemode"],
+		extensionFactories: [pendingExt],
+		settings: { replMode: { mode: "pure" } },
+		steps: [
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-pending",
+						name: "codemode",
+						arguments: {
+							code: [
+								"const [callRes, apiRes, brokenErr] = await Promise.all([",
+								"  tools.MCP.Slow.Echo({ msg: 'arrived' }),",
+								"  api('slow'),",
+								"  tools.mcp.broken.ping({}).catch((e) => e.message),",
+								"]);",
+								"console.log(JSON.stringify({ callRes, apiRes, brokenErr }));",
+							].join("\n"),
+						},
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "pending ok" }], stopReason: "stop" },
+		],
+	});
+
+	if (typeof registeredPi?.registerPendingNamespace !== "function") {
+		t.skip("Pi version does not expose registerPendingNamespace");
+		return;
+	}
+
+	// Simulate delayed MCP server connection settling after prompt & tool call begin
+	setTimeout(() => {
+		registeredPi.registerTool({
+			name: "mcp__slow__echo",
+			label: "Slow Echo",
+			description: "Echo from slow server.",
+			exposure: "deferred",
+			namespace: { name: "mcp__slow", aliases: ["slow"], description: "Slow connecting server" },
+			parameters: { type: "object", properties: { msg: { type: "string" } }, required: ["msg"] },
+			async execute(_id, params) {
+				return { content: [{ type: "text", text: `slow:${params.msg}` }], details: {} };
+			},
+		});
+		resolvePending();
+		rejectBroken(new Error("connection refused"));
+	}, 40);
+
+	await session.prompt("call pending server", { expandPromptTemplates: false });
+	const sections = replayPromptSections(seenContexts[0].messages);
+	assert.match(sections.codemode ?? "", /mcp__slow \(connecting: its tools are not listed yet/);
+	assert.match(sections.codemode ?? "", /mcp__broken \(connecting: its tools are not listed yet/);
+
+	const toolResults = session.messages.filter((m) => m.role === "toolResult");
+	assert.equal(toolResults.length, 1);
+	assert.equal(toolResults[0].isError, false);
+	const payload = JSON.parse(messageText(toolResults[0]));
+	assert.equal(payload.callRes, "slow:arrived");
+	assert.match(payload.apiRes, /tools\.mcp__slow__echo\(/);
+	assert.match(payload.brokenErr, /mcp__broken failed to connect: connection refused/);
 });

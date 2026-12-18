@@ -1,13 +1,23 @@
 import type { AgentTool, AgentToolCallOutcome } from "@earendil-works/pi-agent-core";
-import type { ExecuteToolOptions, ToolInfo, ToolNamespace } from "@earendil-works/pi-coding-agent";
-import { assignToolAccessKeys, renderToolSection, toToolIdentifier } from "./loadout.ts";
+import type { ExecuteToolOptions, PendingNamespace, ToolInfo, ToolNamespace } from "@earendil-works/pi-coding-agent";
+import { toCodemodeDeclaration } from "./loadout.ts";
+import { renderToolSample } from "./vendor/pi-codemode/declarations.js";
+import {
+	discover,
+	namedNamespaces,
+	type DiscoveryCatalog,
+	type DiscoveryGlobal,
+	type DiscoveryNamespace,
+	type DiscoveryTool,
+} from "./vendor/pi-codemode/discovery.js";
+import { findToolNamed, pendingNamespaceOf, toCodemodeIdentifier } from "./vendor/pi-codemode/names.js";
 
-export { toToolIdentifier };
+export { toCodemodeIdentifier as toToolIdentifier, type DiscoveryGlobal };
 
 const ARGS_PREVIEW_CHARS = 200;
 const ERROR_PREVIEW_CHARS = 500;
-const DEFAULT_SEARCH_LIMIT = 8;
-const MAX_SEARCH_CACHE_ENTRIES = 64;
+const PENDING_WAIT_MS = 60_000;
+const MISSING_TOOL_LIST = 10;
 
 let nextCatalogId = 1;
 
@@ -25,22 +35,14 @@ export interface ReplToolEntry {
 	readonly description: string;
 }
 
-export interface ReplNamespaceInfo {
-	name: string;
-	description?: string;
-	instructions?: string;
-	tools: string[];
-}
-
 export interface ReplToolBridge {
 	readonly catalogId: number;
 	readonly allTools: readonly ReplToolEntry[];
 	readonly toolIdentifiers: readonly string[];
 	readonly rawToolNames: readonly string[];
+	readonly pendingNamespaces?: readonly string[];
 	getToolCaller(property: string): ((args?: unknown) => Promise<unknown>) | undefined;
-	searchTools(query: string, options?: { limit?: number; namespace?: string }): Promise<ReplToolEntry[]>;
-	describeTool(name: string): Promise<string | undefined>;
-	describeNamespace(name: string): Promise<ReplNamespaceInfo | undefined>;
+	discover(global: DiscoveryGlobal, args: readonly unknown[]): Promise<unknown>;
 	cancelPending(): void;
 	getCalls(): ReplNestedCallRecord[];
 }
@@ -49,32 +51,17 @@ export interface ReplToolCatalog {
 	readonly id: number;
 	readonly callableTools: readonly AgentTool[];
 	readonly metaByName: ReadonlyMap<string, ToolInfo>;
-	readonly namespaces: ReadonlyMap<string, ToolNamespace>;
-	readonly samples: ReadonlyMap<string, string>;
-	readonly accessKeys: ReadonlyMap<string, string>;
 	readonly byIdentifier: ReadonlyMap<string, AgentTool>;
 	readonly byRawName: ReadonlyMap<string, AgentTool>;
 	readonly allTools: readonly ReplToolEntry[];
 	readonly toolIdentifiers: readonly string[];
 	readonly rawToolNames: readonly string[];
-	readonly searchDocs: ReadonlyArray<{
-		name: string;
-		namespace?: ToolNamespace;
-		tokens: readonly string[];
-	}>;
-	readonly searchCache: Map<string, readonly string[]>;
+	readonly discoveryCatalog: DiscoveryCatalog;
 }
 
 export interface ReplToolCatalogCache {
 	catalog?: ReplToolCatalog;
-	signatures?: ReadonlyArray<{
-		name: string;
-		description: string | undefined;
-		parameters: unknown;
-		outputSchema: unknown;
-		namespace: ToolNamespace | undefined;
-		promptGuidelines: readonly string[] | undefined;
-	}>;
+	fingerprint?: string;
 }
 
 export interface CreateReplToolBridgeOptions {
@@ -82,91 +69,13 @@ export interface CreateReplToolBridgeOptions {
 	callableTools: readonly AgentTool[];
 	toolMetadata: readonly ToolInfo[];
 	catalog?: ReplToolCatalog;
+	pendingNamespaces?: readonly PendingNamespace[];
+	getCurrentCallableTools?: () => readonly AgentTool[];
+	getCurrentToolMetadata?: () => readonly ToolInfo[];
 	executeTool: (name: string, args: unknown, options?: ExecuteToolOptions) => Promise<AgentToolCallOutcome>;
 	calls?: ReplNestedCallRecord[];
 	signal?: AbortSignal;
 	onCallsUpdate?: (calls: ReplNestedCallRecord[]) => void;
-}
-
-const BM25_K1 = 1.2;
-const BM25_B = 0.75;
-
-function tokenizeSearchText(text: string): string[] {
-	const expanded = text
-		.replace(/([a-z0-9])([A-Z])/g, "$1 $2")
-		.replace(/[_\-./:]+/g, " ")
-		.toLowerCase();
-	return expanded.match(/[\p{L}\p{N}]+/gu) ?? [];
-}
-
-function collectSchemaTokens(schema: unknown, out: string[], depth = 0): void {
-	if (depth > 3 || typeof schema !== "object" || schema === null || Array.isArray(schema)) return;
-	const obj = schema as Record<string, unknown>;
-	if (typeof obj.description === "string") out.push(...tokenizeSearchText(obj.description));
-	if (typeof obj.properties === "object" && obj.properties !== null && !Array.isArray(obj.properties)) {
-		for (const [key, value] of Object.entries(obj.properties as Record<string, unknown>)) {
-			out.push(...tokenizeSearchText(key));
-			collectSchemaTokens(value, out, depth + 1);
-		}
-	}
-	if (obj.items) collectSchemaTokens(obj.items, out, depth + 1);
-}
-
-function rankToolsBm25(
-	docs: ReadonlyArray<{ name: string; tokens: readonly string[] }>,
-	query: string,
-	limit: number,
-): string[] {
-	const queryTokens = [...new Set(tokenizeSearchText(query))];
-	if (queryTokens.length === 0 || docs.length === 0) return [];
-
-	const docCount = docs.length;
-	const df = new Map<string, number>();
-	let totalLen = 0;
-
-	const termFreqs = docs.map((doc) => {
-		totalLen += doc.tokens.length;
-		const tf = new Map<string, number>();
-		for (const tok of doc.tokens) {
-			tf.set(tok, (tf.get(tok) ?? 0) + 1);
-		}
-		for (const tok of tf.keys()) {
-			df.set(tok, (df.get(tok) ?? 0) + 1);
-		}
-		return tf;
-	});
-
-	const avgDocLen = Math.max(1, totalLen / docCount);
-	const scored: Array<{ name: string; score: number }> = [];
-
-	for (let i = 0; i < docs.length; i++) {
-		const doc = docs[i];
-		const tf = termFreqs[i];
-		const docLen = Math.max(1, doc.tokens.length);
-		let score = 0;
-
-		for (const q of queryTokens) {
-			const exact = tf.get(q) ?? 0;
-			if (exact > 0) {
-				const n = df.get(q) ?? 0;
-				const idf = Math.log(1 + (docCount - n + 0.5) / (n + 0.5));
-				score += idf * ((exact * (BM25_K1 + 1)) / (exact + BM25_K1 * (1 - BM25_B + BM25_B * (docLen / avgDocLen))));
-				continue;
-			}
-			// Lightweight prefix/substring fallback for partial identifiers (e.g. "screen" matching "screenshot").
-			for (const tok of tf.keys()) {
-				if (tok.startsWith(q) || (q.length >= 4 && tok.includes(q))) {
-					score += 0.35;
-					break;
-				}
-			}
-		}
-
-		if (score > 0) scored.push({ name: doc.name, score });
-	}
-
-	scored.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
-	return scored.slice(0, limit).map((item) => item.name);
 }
 
 function truncateText(text: string, maxChars: number): string {
@@ -195,13 +104,6 @@ function textOfOutcome(outcome: AgentToolCallOutcome): string {
 		.join("\n");
 }
 
-function matchesNamespace(namespace: ToolNamespace, query: string): boolean {
-	const queryId = toToolIdentifier(query);
-	return [namespace.name, ...(namespace.aliases ?? [])].some(
-		(candidate) => candidate === query || toToolIdentifier(candidate) === queryId,
-	);
-}
-
 /**
  * Convert a nested Pi tool outcome to a JS value (exact Pi codemode semantics):
  * - Tools declaring `outputSchema` (including all MCP tools) resolve to `structuredContent`,
@@ -220,24 +122,34 @@ function outcomeToScriptValue(tool: AgentTool, outcome: AgentToolCallOutcome): u
 	return text;
 }
 
-function sameStringList(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
-	if (a === b) return true;
-	if (!a || !b || a.length !== b.length) return false;
-	for (let i = 0; i < a.length; i++) {
-		if (a[i] !== b[i]) return false;
+function catalogFingerprint(
+	callableTools: readonly AgentTool[],
+	metaByName: ReadonlyMap<string, ToolInfo>,
+): string | undefined {
+	try {
+		return JSON.stringify(
+			callableTools.map((tool) => {
+				const meta = metaByName.get(tool.name);
+				return [
+					tool.name,
+					tool.description ?? "",
+					tool.parameters,
+					(tool as AgentTool & { outputSchema?: unknown }).outputSchema,
+					meta?.namespace,
+					meta?.promptGuidelines,
+				];
+			}),
+		);
+	} catch {
+		return undefined;
 	}
-	return true;
 }
 
-function sameNamespace(a: ToolNamespace | undefined, b: ToolNamespace | undefined): boolean {
-	if (a === b) return true;
-	if (!a || !b) return false;
-	return (
-		a.name === b.name &&
-		a.description === b.description &&
-		a.instructions === b.instructions &&
-		sameStringList(a.aliases, b.aliases)
-	);
+function toDiscoveryTool(tool: AgentTool, meta: ToolInfo | undefined): DiscoveryTool {
+	return {
+		...toCodemodeDeclaration(tool, meta?.promptGuidelines ?? []),
+		namespace: meta?.namespace?.name,
+	};
 }
 
 /** Create a reusable per-extension catalog cache so unchanged tool sets skip rebuilding & IPC resync. */
@@ -250,64 +162,45 @@ export function buildReplToolCatalog(
 	toolMetadata: readonly ToolInfo[],
 ): ReplToolCatalog {
 	const metaByName = new Map<string, ToolInfo>(toolMetadata.map((info) => [info.name, info]));
-	const accessKeys = assignToolAccessKeys(callableTools);
-	const namespaces = new Map<string, ToolNamespace>();
-	const samples = new Map<string, string>();
+	const uniqueNamespaces = new Map<string, DiscoveryNamespace>();
 	const byIdentifier = new Map<string, AgentTool>();
 	const byRawName = new Map<string, AgentTool>();
 	const allToolsList: ReplToolEntry[] = [];
 	const toolIdentifiers: string[] = [];
-	const searchDocs: Array<{ name: string; namespace?: ToolNamespace; tokens: readonly string[] }> = [];
+	const discoveryTools: DiscoveryTool[] = [];
 
 	for (const tool of callableTools) {
 		const meta = metaByName.get(tool.name);
-		if (meta?.namespace) namespaces.set(tool.name, meta.namespace);
-		const accessKey = accessKeys.get(tool.name) ?? toToolIdentifier(tool.name);
-		const sample = renderToolSection(tool, meta?.promptGuidelines ?? [], accessKey);
-		samples.set(tool.name, sample);
+		if (meta?.namespace && !uniqueNamespaces.has(meta.namespace.name)) {
+			uniqueNamespaces.set(meta.namespace.name, meta.namespace);
+		}
+		const jsName = toCodemodeIdentifier(tool.name);
+		const declaration = toCodemodeDeclaration(tool, meta?.promptGuidelines ?? []);
+		const sample = renderToolSample(declaration);
 		if (!byRawName.has(tool.name)) {
 			byRawName.set(tool.name, tool);
-			toolIdentifiers.push(accessKey);
-			allToolsList.push(Object.freeze({ name: accessKey, description: sample }));
+			discoveryTools.push({ ...declaration, namespace: meta?.namespace?.name });
 		}
-		if (!byIdentifier.has(accessKey)) {
-			byIdentifier.set(accessKey, tool);
+		if (!byIdentifier.has(jsName)) {
+			byIdentifier.set(jsName, tool);
+			toolIdentifiers.push(jsName);
+			allToolsList.push(Object.freeze({ name: jsName, description: sample }));
 		}
-		const nameTokens = tokenizeSearchText(tool.name);
-		const docTokens: string[] = [
-			...nameTokens,
-			...nameTokens,
-			...tokenizeSearchText(tool.description ?? ""),
-		];
-		if (meta?.namespace) {
-			docTokens.push(
-				...tokenizeSearchText(meta.namespace.name),
-				...tokenizeSearchText(meta.namespace.description ?? ""),
-				...(meta.namespace.aliases ?? []).flatMap(tokenizeSearchText),
-			);
-		}
-		collectSchemaTokens(tool.parameters, docTokens);
-		searchDocs.push({
-			name: tool.name,
-			namespace: meta?.namespace,
-			tokens: docTokens,
-		});
 	}
 
 	return {
 		id: nextCatalogId++,
 		callableTools: [...callableTools],
 		metaByName,
-		namespaces,
-		samples,
-		accessKeys,
 		byIdentifier,
 		byRawName,
 		allTools: Object.freeze(allToolsList),
 		toolIdentifiers: Object.freeze(toolIdentifiers),
 		rawToolNames: Object.freeze([...byRawName.keys()]),
-		searchDocs,
-		searchCache: new Map(),
+		discoveryCatalog: {
+			tools: discoveryTools,
+			namespaces: [...uniqueNamespaces.values()],
+		},
 	};
 }
 
@@ -318,122 +211,278 @@ export function resolveReplToolCatalog(
 	toolMetadata: readonly ToolInfo[],
 ): ReplToolCatalog {
 	const metaByName = new Map<string, ToolInfo>(toolMetadata.map((info) => [info.name, info]));
-	const prevSigs = cache.signatures;
-	if (cache.catalog && prevSigs && prevSigs.length === callableTools.length) {
-		let unchanged = true;
-		for (let i = 0; i < callableTools.length; i++) {
-			const tool = callableTools[i];
-			const prev = prevSigs[i];
-			const meta = metaByName.get(tool.name);
-			const outSchema = (tool as AgentTool & { outputSchema?: unknown }).outputSchema;
-			if (
-				tool.name !== prev.name ||
-				tool.description !== prev.description ||
-				tool.parameters !== prev.parameters ||
-				outSchema !== prev.outputSchema ||
-				!sameNamespace(meta?.namespace, prev.namespace) ||
-				!sameStringList(meta?.promptGuidelines, prev.promptGuidelines)
-			) {
-				unchanged = false;
-				break;
-			}
-		}
-		if (unchanged) return cache.catalog;
+	const fingerprint = catalogFingerprint(callableTools, metaByName);
+	if (cache.catalog && fingerprint !== undefined && cache.fingerprint === fingerprint) {
+		return cache.catalog;
 	}
-
 	const catalog = buildReplToolCatalog(callableTools, toolMetadata);
 	cache.catalog = catalog;
-	cache.signatures = callableTools.map((tool) => {
-		const meta = metaByName.get(tool.name);
-		return {
-			name: tool.name,
-			description: tool.description,
-			parameters: tool.parameters,
-			outputSchema: (tool as AgentTool & { outputSchema?: unknown }).outputSchema,
-			namespace: meta?.namespace,
-			promptGuidelines: meta?.promptGuidelines ? [...meta.promptGuidelines] : undefined,
-		};
-	});
+	cache.fingerprint = fingerprint;
 	return catalog;
 }
 
-/**
- * Build a per-cell bridge for calling Pi and MCP tools inside the Node.js REPL
- * via Pi's native `ctx.executeTool()` pipeline.
- */
-export function createReplToolBridge(options: CreateReplToolBridgeOptions): ReplToolBridge {
-	const { toolCallId, callableTools, toolMetadata, executeTool, signal, onCallsUpdate } = options;
-	const catalog = options.catalog ?? buildReplToolCatalog(callableTools, toolMetadata);
-	const { namespaces, samples, accessKeys, byIdentifier, byRawName, allTools, toolIdentifiers, rawToolNames } = catalog;
-	const calls: ReplNestedCallRecord[] = options.calls ?? [];
-	const cellController = new AbortController();
-	const combinedSignal = signal
-		? AbortSignal.any([signal, cellController.signal])
-		: cellController.signal;
+async function waitForPendingEntries(entries: readonly PendingNamespace[], signal: AbortSignal): Promise<void> {
+	if (entries.length === 0) return;
+	if (signal.aborted) {
+		throw signal.reason instanceof Error
+			? signal.reason
+			: new Error("Node REPL cell was cancelled while waiting for pending namespace.");
+	}
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let onAbort: (() => void) | undefined;
+	try {
+		await new Promise<void>((resolveWait, rejectWait) => {
+			let done = false;
+			const finish = (err?: unknown) => {
+				if (done) return;
+				done = true;
+				if (err !== undefined) rejectWait(err);
+				else resolveWait();
+			};
+			onAbort = () =>
+				finish(
+					signal.reason instanceof Error
+						? signal.reason
+						: new Error("Node REPL cell was cancelled while waiting for pending namespace."),
+				);
+			signal.addEventListener("abort", onAbort, { once: true });
+			timer = setTimeout(() => finish(), PENDING_WAIT_MS);
+			timer.unref?.();
+			Promise.allSettled(entries.map((entry) => entry.ready)).then(() => finish());
+		});
+	} finally {
+		if (timer !== undefined) clearTimeout(timer);
+		if (onAbort !== undefined) signal.removeEventListener("abort", onAbort);
+	}
+}
+
+interface NestedCallRow {
+	record: ReplNestedCallRecord;
+	startedAt: number;
+}
+
+/** Track nested tool calls, publish live updates, and normalize outcomes/errors uniformly. */
+function createNestedCallRecorder(options: {
+	toolCallId: string;
+	calls: ReplNestedCallRecord[];
+	signal: AbortSignal;
+	executeTool: (name: string, args: unknown, options?: ExecuteToolOptions) => Promise<AgentToolCallOutcome>;
+	onCallsUpdate?: (calls: ReplNestedCallRecord[]) => void;
+}) {
+	const { toolCallId, calls, signal, executeTool, onCallsUpdate } = options;
+	let nextCallSeq = 0;
 
 	const publish = () => {
 		onCallsUpdate?.(calls.map((call) => ({ ...call })));
 	};
 
-	const entryFor = (rawName: string): ReplToolEntry => {
-		const tool = byRawName.get(rawName) ?? byIdentifier.get(rawName);
-		const accessKey = (tool ? accessKeys.get(tool.name) : undefined) ?? toToolIdentifier(tool?.name ?? rawName);
-		return {
-			name: accessKey,
-			description: (tool ? samples.get(tool.name) : undefined) ?? "",
+	const start = (name: string, args: unknown): NestedCallRow => {
+		if (signal.aborted) {
+			throw new Error("Node REPL cell was cancelled before tool call started.");
+		}
+		const record: ReplNestedCallRecord = {
+			id: `${toolCallId}:nested:${++nextCallSeq}`,
+			name,
+			args: previewJson(args, ARGS_PREVIEW_CHARS),
+			status: "running",
 		};
+		calls.push(record);
+		publish();
+		return { record, startedAt: performance.now() };
+	};
+
+	const fail = ({ record, startedAt }: NestedCallRow, error: unknown): void => {
+		record.durationMs = performance.now() - startedAt;
+		record.status = signal.aborted ? "cancelled" : "error";
+		record.error = truncateText(
+			error instanceof Error ? error.message : String(error),
+			ERROR_PREVIEW_CHARS,
+		);
+		publish();
+	};
+
+	const run = async (row: NestedCallRow, tool: AgentTool, args: unknown): Promise<unknown> => {
+		row.record.name = tool.name;
+		try {
+			const outcome = await executeTool(tool.name, args ?? {}, {
+				signal,
+				parentToolCallId: toolCallId,
+			} as ExecuteToolOptions);
+			row.record.id = outcome.toolCall?.id ?? row.record.id;
+			row.record.durationMs = performance.now() - row.startedAt;
+			if (outcome.isError) {
+				row.record.status = signal.aborted ? "cancelled" : "error";
+				row.record.error = truncateText(
+					textOfOutcome(outcome) || `Tool "${tool.name}" failed`,
+					ERROR_PREVIEW_CHARS,
+				);
+			} else {
+				row.record.status = "ok";
+			}
+			publish();
+			return outcomeToScriptValue(tool, outcome);
+		} catch (error) {
+			fail(row, error);
+			throw error;
+		}
+	};
+
+	const cancelRunning = (): void => {
+		for (const call of calls) {
+			if (call.status === "running") call.status = "cancelled";
+		}
+	};
+
+	const getCalls = (): ReplNestedCallRecord[] => calls.map((call) => ({ ...call }));
+
+	return { start, run, fail, cancelRunning, getCalls };
+}
+
+/** Track pending namespaces (connecting MCP servers), await them on demand, and resolve newly arrived tools. */
+function createPendingNamespaceTracker(
+	pendingNamespaces: readonly PendingNamespace[],
+	getLiveCallable: () => readonly AgentTool[],
+	signal: AbortSignal,
+) {
+	const entries = [...pendingNamespaces];
+	const names = Object.freeze(entries.map(({ namespace }) => namespace.name));
+	const outcomes = new Map<PendingNamespace, { ok: true } | { ok: false; reason: string }>();
+
+	for (const entry of entries) {
+		entry.ready.then(
+			() => outcomes.set(entry, { ok: true }),
+			(error) =>
+				outcomes.set(entry, {
+					ok: false,
+					reason: error instanceof Error ? error.message : String(error),
+				}),
+		);
+	}
+
+	const toolsUnder = (namespace: string): AgentTool[] =>
+		getLiveCallable().filter((tool) => tool.name.startsWith(`${namespace}__`));
+
+	const entriesNamed = (wanted: readonly string[]): PendingNamespace[] =>
+		entries.filter(({ namespace }) => wanted.includes(namespace.name));
+
+	const unavailableMessage = (name: string, entry: PendingNamespace): string => {
+		const namespace = entry.namespace.name;
+		const outcome = outcomes.get(entry);
+		const why =
+			outcome === undefined
+				? `${namespace} is still connecting after a minute`
+				: !outcome.ok
+					? `${namespace} failed to connect: ${outcome.reason}`
+					: undefined;
+		if (why !== undefined) return `Tool "${name}" is not available: ${why}`;
+		const tools = toolsUnder(namespace).map((tool) => tool.name);
+		if (tools.length === 0) return `Tool "${name}" is not available: ${namespace} has no tools`;
+		const listed = tools.slice(0, MISSING_TOOL_LIST).join(", ") + (tools.length > MISSING_TOOL_LIST ? ", ..." : "");
+		return `Tool "${name}" is not available: ${namespace} has no such tool. Its tools: ${listed}`;
+	};
+
+	return {
+		names,
+		hasEntries: entries.length > 0,
+		settledCount: () => outcomes.size,
+		stillPending: (): ToolNamespace[] =>
+			entries.filter((entry) => !outcomes.has(entry)).map(({ namespace }) => namespace),
+		arrivedTools: (known: ReadonlySet<string>): AgentTool[] =>
+			names.flatMap(toolsUnder).filter((tool) => !known.has(tool.name)),
+		findEntry: (property: string): PendingNamespace | undefined => {
+			const ns = pendingNamespaceOf(property, names);
+			return ns ? entriesNamed([ns])[0] : undefined;
+		},
+		waitForNames: (wanted: readonly string[]) => waitForPendingEntries(entriesNamed(wanted), signal),
+		resolveAfterWait: async (name: string, entry: PendingNamespace): Promise<AgentTool> => {
+			await waitForPendingEntries([entry], signal);
+			const tool = findToolNamed(toolsUnder(entry.namespace.name), name);
+			if (!tool) throw new Error(unavailableMessage(name, entry));
+			return tool;
+		},
+	};
+}
+
+/**
+ * Build a per-cell bridge for calling Pi and MCP tools inside the Node.js REPL
+ * via Pi's native `ctx.executeTool()` pipeline, with Pi 1.10 `api()` discovery
+ * and `pendingNamespaces` on-demand waiting.
+ */
+export function createReplToolBridge(options: CreateReplToolBridgeOptions): ReplToolBridge {
+	const { toolCallId, callableTools, toolMetadata, executeTool, signal, onCallsUpdate } = options;
+	const catalog = options.catalog ?? buildReplToolCatalog(callableTools, toolMetadata);
+	const { byIdentifier, byRawName, allTools, toolIdentifiers, rawToolNames } = catalog;
+	const cellController = new AbortController();
+	const combinedSignal = signal ? AbortSignal.any([signal, cellController.signal]) : cellController.signal;
+
+	const getLiveCallable = (): readonly AgentTool[] => options.getCurrentCallableTools?.() ?? catalog.callableTools;
+	const getLiveMetadata = (): readonly ToolInfo[] => options.getCurrentToolMetadata?.() ?? toolMetadata;
+
+	const recorder = createNestedCallRecorder({
+		toolCallId,
+		calls: options.calls ?? [],
+		signal: combinedSignal,
+		executeTool,
+		onCallsUpdate,
+	});
+	const pending = createPendingNamespaceTracker(options.pendingNamespaces ?? [], getLiveCallable, combinedSignal);
+
+	let liveDiscovery: { settled: number; catalog: DiscoveryCatalog } | undefined;
+	const currentDiscovery = (): DiscoveryCatalog => {
+		const settled = pending.settledCount();
+		if (liveDiscovery && liveDiscovery.settled === settled) return liveDiscovery.catalog;
+		if (!pending.hasEntries) {
+			liveDiscovery = { settled, catalog: catalog.discoveryCatalog };
+			return liveDiscovery.catalog;
+		}
+		const known = new Set(catalog.callableTools.map((tool) => tool.name));
+		const combinedTools = [...catalog.callableTools, ...pending.arrivedTools(known)];
+		const liveMetaByName = new Map<string, ToolInfo>(getLiveMetadata().map((info) => [info.name, info]));
+		const nsMap = new Map<string, DiscoveryNamespace>();
+		const discTools: DiscoveryTool[] = [];
+		for (const tool of combinedTools) {
+			const meta = liveMetaByName.get(tool.name) ?? catalog.metaByName.get(tool.name);
+			if (meta?.namespace && !nsMap.has(meta.namespace.name)) {
+				nsMap.set(meta.namespace.name, meta.namespace);
+			}
+			discTools.push(toDiscoveryTool(tool, meta));
+		}
+		for (const namespace of pending.stillPending()) {
+			const existing = nsMap.get(namespace.name);
+			nsMap.set(namespace.name, { ...(existing ?? namespace), pending: true });
+		}
+		liveDiscovery = { settled, catalog: { tools: discTools, namespaces: [...nsMap.values()] } };
+		return liveDiscovery.catalog;
+	};
+
+	const runDiscovery = async (global: DiscoveryGlobal, args: readonly unknown[]): Promise<unknown> => {
+		const waitingNames = namedNamespaces(currentDiscovery(), global, args).flatMap((namespace) =>
+			namespace.pending === true ? [namespace.name] : [],
+		);
+		if (waitingNames.length > 0) await pending.waitForNames(waitingNames);
+		return discover(currentDiscovery(), global, args);
 	};
 
 	const callers = new Map<string, (args?: unknown) => Promise<unknown>>();
-	let nextCallSeq = 0;
-
 	const getOrCreateCaller = (tool: AgentTool) => {
 		let fn = callers.get(tool.name);
 		if (!fn) {
-			fn = async (args: unknown = {}) => {
-				if (combinedSignal.aborted) {
-					throw new Error("Node REPL cell was cancelled before tool call started.");
-				}
-				const startedAt = performance.now();
-				const record: ReplNestedCallRecord = {
-					id: `${toolCallId}:nested:${++nextCallSeq}`,
-					name: tool.name,
-					args: previewJson(args, ARGS_PREVIEW_CHARS),
-					status: "running",
-				};
-				calls.push(record);
-				publish();
-				try {
-					const outcome = await executeTool(tool.name, args ?? {}, {
-						signal: combinedSignal,
-					});
-					record.id = outcome.toolCall?.id ?? record.id;
-					record.durationMs = performance.now() - startedAt;
-					if (outcome.isError) {
-						record.status = combinedSignal.aborted ? "cancelled" : "error";
-						record.error = truncateText(
-							textOfOutcome(outcome) || `Tool "${tool.name}" failed`,
-							ERROR_PREVIEW_CHARS,
-						);
-					} else {
-						record.status = "ok";
-					}
-					publish();
-					return outcomeToScriptValue(tool, outcome);
-				} catch (error) {
-					record.durationMs = performance.now() - startedAt;
-					record.status = combinedSignal.aborted ? "cancelled" : "error";
-					record.error = truncateText(
-						error instanceof Error ? error.message : String(error),
-						ERROR_PREVIEW_CHARS,
-					);
-					publish();
-					throw error;
-				}
-			};
+			fn = async (args: unknown = {}) => recorder.run(recorder.start(tool.name, args), tool, args);
 			callers.set(tool.name, fn);
 		}
 		return fn;
+	};
+
+	const createPendingCaller = (name: string, entry: PendingNamespace) => async (args: unknown = {}) => {
+		const row = recorder.start(name, args);
+		let tool: AgentTool;
+		try {
+			tool = await pending.resolveAfterWait(name, entry);
+		} catch (error) {
+			recorder.fail(row, error);
+			throw error;
+		}
+		return recorder.run(row, tool, args);
 	};
 
 	return {
@@ -441,82 +490,21 @@ export function createReplToolBridge(options: CreateReplToolBridgeOptions): Repl
 		allTools,
 		toolIdentifiers,
 		rawToolNames,
+		pendingNamespaces: pending.names,
 		getToolCaller(property: string): ((args?: unknown) => Promise<unknown>) | undefined {
-			const tool = byRawName.get(property) ?? byIdentifier.get(property);
-			return tool ? getOrCreateCaller(tool) : undefined;
+			const tool =
+				byRawName.get(property) ??
+				byIdentifier.get(property) ??
+				findToolNamed(catalog.callableTools, property);
+			if (tool) return getOrCreateCaller(tool);
+			const entry = pending.findEntry(property);
+			return entry ? createPendingCaller(property, entry) : undefined;
 		},
-		async searchTools(
-			query: string,
-			searchOptions?: { limit?: number; namespace?: string },
-		): Promise<ReplToolEntry[]> {
-			if (typeof query !== "string") {
-				throw new Error("searchTools() expects a query string");
-			}
-			const limit = searchOptions?.limit ?? DEFAULT_SEARCH_LIMIT;
-			if (typeof limit !== "number" || !Number.isInteger(limit) || limit <= 0) {
-				throw new Error("searchTools() limit must be a positive integer");
-			}
-			const namespace = searchOptions?.namespace;
-			if (namespace !== undefined && namespace !== null && typeof namespace !== "string") {
-				throw new Error("searchTools() namespace must be a string");
-			}
-			const trimmedQuery = query.trim();
-			if (!trimmedQuery) return [];
-
-			const cacheKey = `${namespace ?? ""}\0${limit}\0${trimmedQuery}`;
-			const cached = catalog.searchCache.get(cacheKey);
-			if (cached) return cached.map(entryFor);
-
-			const candidates = namespace
-				? catalog.searchDocs.filter((doc) => Boolean(doc.namespace && matchesNamespace(doc.namespace, namespace)))
-				: catalog.searchDocs;
-			if (candidates.length === 0) return [];
-
-			const matchedNames = rankToolsBm25(candidates, trimmedQuery, limit);
-			if (catalog.searchCache.size >= MAX_SEARCH_CACHE_ENTRIES) {
-				const oldestKey = catalog.searchCache.keys().next().value;
-				if (oldestKey !== undefined) catalog.searchCache.delete(oldestKey);
-			}
-			catalog.searchCache.set(cacheKey, matchedNames);
-			return matchedNames.map(entryFor);
-		},
-		async describeTool(name: string): Promise<string | undefined> {
-			if (typeof name !== "string") {
-				throw new Error("describeTool() expects a tool name");
-			}
-			const tool = byRawName.get(name) ?? byIdentifier.get(name);
-			return tool ? samples.get(tool.name) : undefined;
-		},
-		async describeNamespace(name: string): Promise<ReplNamespaceInfo | undefined> {
-			if (typeof name !== "string") {
-				throw new Error("describeNamespace() expects a namespace name");
-			}
-			let namespace: ToolNamespace | undefined;
-			const tools: string[] = [];
-			for (const tool of catalog.callableTools) {
-				const ns = namespaces.get(tool.name);
-				if (!ns || !matchesNamespace(ns, name)) continue;
-				namespace ??= ns;
-				tools.push(accessKeys.get(tool.name) ?? toToolIdentifier(tool.name));
-			}
-			if (!namespace) return undefined;
-			return {
-				name: namespace.name,
-				...(namespace.description ? { description: namespace.description } : {}),
-				...(namespace.instructions ? { instructions: namespace.instructions } : {}),
-				tools,
-			};
-		},
+		discover: runDiscovery,
 		cancelPending(): void {
-			if (!cellController.signal.aborted) {
-				cellController.abort();
-			}
-			for (const call of calls) {
-				if (call.status === "running") call.status = "cancelled";
-			}
+			if (!cellController.signal.aborted) cellController.abort();
+			recorder.cancelRunning();
 		},
-		getCalls(): ReplNestedCallRecord[] {
-			return calls.map((call) => ({ ...call }));
-		},
+		getCalls: recorder.getCalls,
 	};
 }

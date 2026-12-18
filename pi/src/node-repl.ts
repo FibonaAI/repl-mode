@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
-import type { ReplNestedCallRecord, ReplToolBridge } from "./bridge.ts";
+import type { DiscoveryGlobal, ReplNestedCallRecord, ReplToolBridge } from "./bridge.ts";
 import {
 	type CapturedImage,
 	type FinalizeImageOptions,
@@ -93,11 +93,10 @@ type ChildMessage =
 			type: "host_call";
 			cellId: number;
 			callId: number;
-			kind: "tool" | "searchTools" | "describeTool" | "describeNamespace";
+			kind: "tool" | "discover";
 			name?: string;
+			global?: DiscoveryGlobal;
 			args?: unknown;
-			query?: string;
-			options?: { limit?: number; namespace?: string };
 	  }
 	| { type: "done"; cellId: number; rssBytes: number; ok: boolean; error?: string };
 
@@ -514,12 +513,10 @@ export class NodeReplRuntime {
 				const caller = bridge.getToolCaller(name);
 				if (!caller) throw new TypeError(`tools.${name} does not exist.`);
 				reply({ ok: true, value: await caller(message.args) });
-			} else if (kind === "searchTools") {
-				reply({ ok: true, value: await bridge.searchTools(message.query as string, message.options) });
-			} else if (kind === "describeTool") {
-				reply({ ok: true, value: await bridge.describeTool(message.name as string) });
-			} else if (kind === "describeNamespace") {
-				reply({ ok: true, value: await bridge.describeNamespace(message.name as string) });
+			} else if (kind === "discover") {
+				const global = message.global;
+				if (!global) throw new Error("Discovery global name is required.");
+				reply({ ok: true, value: await bridge.discover(global, Array.isArray(message.args) ? message.args : []) });
 			} else {
 				throw new Error(`Unsupported REPL host call kind: ${String(kind)}`);
 			}
@@ -793,6 +790,7 @@ export class NodeReplRuntime {
 					cellId,
 					code,
 					hasBridge: Boolean(toolBridge),
+					pendingNamespaces: toolBridge?.pendingNamespaces ? [...toolBridge.pendingNamespaces] : [],
 					...(needsCatalogSync && toolBridge
 						? {
 								catalog: {

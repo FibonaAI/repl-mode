@@ -55,7 +55,7 @@ pi install npm:pi-repl-mode
 | `image(input)`（REPL 全局函数） | 无 | 仅 `codemode` | 仅 `codemode` | 仅 `codemode` |
 
 在 `codemode` 里，Pi 内置工具、MCP 工具和扩展工具通过 `tools.<name>(args)` 调用，`image(input)` 是 REPL 的全局函数。  
-¹ `deferred` 工具在 `codemode` 里通过 `searchTools()` / `describeTool()` 查找（如果 Pi 的 `tool_search` 已启用，在 `on` 模式下也可以加载后直接调用）。
+¹ `deferred` 工具会在 `<codemode>` 系统提示词段落中列出所属命名空间，在 `codemode` 里通过 `api()` / `searchTools()` / `describeTool()` / `describeNamespace()` 按需查找（如果 Pi 的 `tool_search` 已启用，在 `on` 模式下也可以加载后直接调用）。
 
 ### 设置（`replMode`）
 
@@ -63,7 +63,7 @@ pi install npm:pi-repl-mode
 |---|---|---|
 | `mode` | `"pure"` | 工具暴露方式：`on`、`only` 或 `pure`。 |
 | `toolProtocol` | `"json"` | `codemode` 调用格式：`json` 或 `freeform`。 |
-| `inlineBudget` | `3000` | 内联工具说明的 token 预算。 |
+| `inlineBudget` | `0` | `<codemode>` 中内联非直出 `codemode` 工具声明的估算 token 预算（`only`/`pure` 模式下隐藏的直出工具始终强制内联）。 |
 | `defaultTimeout` | `300` | 每个 cell 的超时秒数。 |
 | `maxMemoryMiB` | `512` | REPL 内存上限（MiB），超过后重置 REPL。 |
 | `allowPackageInstall` | `false` | 是否允许在 `$REPL_ENV` 里安装包。 |

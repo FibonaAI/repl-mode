@@ -23,7 +23,7 @@ export const REPL_TOOL_INTRO_BASE: readonly string[] = [
 
 const TOOL_BRIDGE_LINES: readonly string[] = [
 	"- Tools: `await tools.<name>({ ...args })` resolves to a string (or an object when declared with `outputSchema`, including error objects—check its fields) and rejects on failure; calls still running when the cell ends are cancelled.",
-	"- Discovery: `ALL_TOOLS`, `await searchTools(query, { limit?, namespace? })`, `await describeTool(name)`, and `await describeNamespace(name)` inspect unlisted tools (such as MCP tools).",
+	'- Discovery: `await api(...)` inspects unlisted tools and namespaces in one call — pass namespace names, tool names, or `{ query, namespace?, limit? }` (`ALL_TOOLS`, `searchTools`, `describeTool`, `describeNamespace` also work).',
 ];
 
 export const REPL_PROMPT_SNIPPET =

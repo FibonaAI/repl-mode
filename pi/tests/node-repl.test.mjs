@@ -556,9 +556,7 @@ test("Node REPL IPC handles non-cloneable tool args/results via JSON fallback an
 					return { echoed: args, fn: () => "ignored" };
 				};
 			},
-			searchTools: async () => [],
-			describeTool: async () => undefined,
-			describeNamespace: async () => undefined,
+			discover: async () => undefined,
 			cancelPending() {},
 			getCalls: () => calls,
 		};
