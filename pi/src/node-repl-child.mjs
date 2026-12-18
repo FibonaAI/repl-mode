@@ -184,6 +184,17 @@ function replError(error, code, filename) {
 }
 
 function formatReplError(error) {
+	if (typeof error === "string") return error;
+	try {
+		return inspect(error, { colors: false });
+	} catch {
+		/* Custom inspect hooks can be user code. */
+	}
+	try {
+		return inspect(error, { colors: false, customInspect: false });
+	} catch {
+		/* Ignore throwing property getters during fallback inspection. */
+	}
 	try {
 		if (typeof error?.stack === "string") return error.stack;
 	} catch {

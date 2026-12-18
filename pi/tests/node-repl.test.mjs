@@ -215,6 +215,68 @@ test("Node REPL reports runtime errors promptly and preserves state", async (t) 
 	assert.equal(runtime.childPid, pidBefore);
 });
 
+test("Node REPL formats uncaught errors with inspect so subprocess stdout, metadata, causes, and objects are preserved", async (t) => {
+	const { runtime } = createRuntime(t);
+	const init = await runtime.execute("var marker = 7;");
+	assert.equal(init.isError, undefined);
+	const pidBefore = runtime.childPid;
+
+	const execFail = await runtime.execute(
+		'require("node:child_process").execFileSync(process.execPath, ["-e", "console.log(\'EXEC_STDOUT_OK\'); process.exit(3)"], { encoding: "utf8" })',
+	);
+	assert.equal(execFail.isError, true);
+	assert.match(resultText(execFail), /Command failed/);
+	assert.match(resultText(execFail), /status:\s*3/);
+	assert.match(resultText(execFail), /EXEC_STDOUT_OK/);
+
+	const execShellFail = await runtime.execute(
+		'require("node:child_process").execSync("echo SHELL_STDOUT_OK; exit 2", { encoding: "utf8" })',
+	);
+	assert.equal(execShellFail.isError, true);
+	assert.match(resultText(execShellFail), /Command failed/);
+	assert.match(resultText(execShellFail), /status:\s*2/);
+	assert.match(resultText(execShellFail), /SHELL_STDOUT_OK/);
+
+	const execTimeout = await runtime.execute(
+		'require("node:child_process").execFileSync(process.execPath, ["-e", "console.log(\'PARTIAL_BEFORE_TIMEOUT\'); setTimeout(() => {}, 5000)"], { encoding: "utf8", timeout: 100 })',
+	);
+	assert.equal(execTimeout.isError, true);
+	assert.match(resultText(execTimeout), /ETIMEDOUT/);
+	assert.match(resultText(execTimeout), /PARTIAL_BEFORE_TIMEOUT/);
+
+	const withCause = await runtime.execute(
+		'throw Object.assign(new Error("outer-boom", { cause: new TypeError("inner-cause") }), { code: "E_CUSTOM" })',
+	);
+	assert.equal(withCause.isError, true);
+	assert.match(resultText(withCause), /Error: outer-boom/);
+	assert.match(resultText(withCause), /inner-cause/);
+	assert.match(resultText(withCause), /code:\s*'E_CUSTOM'/);
+
+	const plainObj = await runtime.execute('throw { code: 404, detail: "not-found" }');
+	assert.equal(plainObj.isError, true);
+	assert.match(resultText(plainObj), /code:\s*404/);
+	assert.match(resultText(plainObj), /not-found/);
+
+	const plainStr = await runtime.execute('throw "raw-string-error"');
+	assert.equal(plainStr.isError, true);
+	assert.equal(resultText(plainStr), "raw-string-error");
+
+	const badCustomInspect = await runtime.execute(`
+		throw Object.assign(new Error("bad-inspect"), {
+			code: "E_FALLBACK",
+			[Symbol.for("nodejs.util.inspect.custom")]() { throw new Error("inspect-hook-boom"); },
+		});
+	`);
+	assert.equal(badCustomInspect.isError, true);
+	assert.match(resultText(badCustomInspect), /Error: bad-inspect/);
+	assert.match(resultText(badCustomInspect), /E_FALLBACK/);
+
+	const stillAlive = await runtime.execute("console.log(marker)");
+	assert.equal(stillAlive.isError, undefined);
+	assert.equal(resultText(stillAlive), "7");
+	assert.equal(runtime.childPid, pidBefore);
+});
+
 test("Node REPL disables $REPL_ENV by default and resolves envDir packages before cwd when envDir is provided", async (t) => {
 	const { root, cwd, outputDir } = createRuntime(t);
 	const envDir = join(root, "repl-env");
