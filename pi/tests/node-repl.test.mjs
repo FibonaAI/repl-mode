@@ -165,6 +165,56 @@ test("Node REPL unwraps Recoverable syntax errors with diagnostics and stays usa
 	assert.equal(resultText(ok), "3");
 });
 
+test("Node REPL reports runtime errors promptly and preserves state", async (t) => {
+	const { runtime } = createRuntime(t);
+
+	const init = await runtime.execute("const retainedValue = 41;");
+	assert.equal(init.isError, undefined);
+	const pidBefore = runtime.childPid;
+
+	const cases = [
+		{ code: 'throw new Error("sync-boom")', expected: /Error: sync-boom/ },
+		{ code: "missingIdentifier", expected: /ReferenceError: missingIdentifier is not defined/ },
+		{ code: 'await Promise.reject(new Error("async-boom"))', expected: /Error: async-boom/ },
+		{ code: "const retainedValue = 42;", expected: /SyntaxError: Identifier 'retainedValue' has already been declared/ },
+		{
+			code: 'await new Promise((r) => { setTimeout(() => { throw new Error("timer-boom"); }, 20); setTimeout(r, 300); })',
+			expected: /Error: timer-boom/,
+		},
+	];
+	for (const { code, expected } of cases) {
+		const result = await within(runtime.execute(code), 2000, `Cell did not settle: ${code}`);
+		assert.equal(result.isError, true, `Expected error for: ${code}`);
+		assert.equal(result.details.timedOut, false, `Cell timed out: ${code}`);
+		assert.equal(result.details.replReset, undefined, `REPL reset for: ${code}`);
+		assert.match(result.details.error, expected);
+		assert.match(resultText(result), expected);
+		assert.equal(runtime.childPid, pidBefore, `REPL restarted for: ${code}`);
+	}
+
+	const after = await runtime.execute("console.log(retainedValue)");
+	assert.equal(after.isError, undefined);
+	assert.equal(resultText(after), "41");
+
+	// A late unrenderable error from a finished cell must not crash the child or disrupt the next cell.
+	const scheduleLate = await runtime.execute(`
+		setTimeout(() => {
+			throw {
+				[Symbol.for("nodejs.util.inspect.custom")]() { throw new Error("late-inspect-boom"); },
+				get stack() { throw new Error("late-stack-boom"); },
+			};
+		}, 25);
+		console.log("scheduled");
+	`);
+	assert.equal(scheduleLate.isError, undefined);
+	assert.equal(resultText(scheduleLate), "scheduled");
+
+	const duringLate = await runtime.execute("await new Promise((r) => setTimeout(r, 100)); console.log(retainedValue)");
+	assert.equal(duringLate.isError, undefined);
+	assert.equal(resultText(duringLate), "41");
+	assert.equal(runtime.childPid, pidBefore);
+});
+
 test("Node REPL disables $REPL_ENV by default and resolves envDir packages before cwd when envDir is provided", async (t) => {
 	const { root, cwd, outputDir } = createRuntime(t);
 	const envDir = join(root, "repl-env");
