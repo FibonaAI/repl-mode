@@ -73,6 +73,42 @@ test("BunReplRuntime persists state, uses explicit output only, and exposes Bun 
     assert.equal(rErr3.isError, true);
     assert.match(rErr3.content, /async-boom/);
 
+    // Error inspection preserves subprocess stdout/status, causes, plain objects, and safe fallbacks.
+    const rExecFail = await runtime.execute(
+      'require("node:child_process").execSync("echo BUN_EXEC_STDOUT; exit 3", { encoding: "utf8" });',
+    );
+    assert.equal(rExecFail.isError, true);
+    assert.match(rExecFail.content, /Command failed/);
+    assert.match(rExecFail.content, /status:\s*3/);
+    assert.match(rExecFail.content, /BUN_EXEC_STDOUT/);
+
+    const rCause = await runtime.execute(
+      'throw Object.assign(new Error("outer-boom", { cause: new TypeError("inner-cause") }), { code: "E_CUSTOM" });',
+    );
+    assert.equal(rCause.isError, true);
+    assert.match(rCause.content, /outer-boom/);
+    assert.match(rCause.content, /inner-cause/);
+    assert.match(rCause.content, /E_CUSTOM/);
+
+    const rObj = await runtime.execute('throw { code: 404, detail: "not-found" };');
+    assert.equal(rObj.isError, true);
+    assert.match(rObj.content, /404/);
+    assert.match(rObj.content, /not-found/);
+
+    const rStr = await runtime.execute('throw "raw-string-error";');
+    assert.equal(rStr.isError, true);
+    assert.equal(rStr.content, "raw-string-error");
+
+    const rBadInspect = await runtime.execute(`
+      throw Object.assign(new Error("bad-inspect"), {
+        code: "E_FALLBACK",
+        [Symbol.for("nodejs.util.inspect.custom")]() { throw new Error("inspect-hook-boom"); },
+      });
+    `);
+    assert.equal(rBadInspect.isError, true);
+    assert.match(rBadInspect.content, /bad-inspect/);
+    assert.match(rBadInspect.content, /E_FALLBACK/);
+
     // State still intact after all errors.
     const r4 = await runtime.execute("console.log(counter, text);");
     assert.equal(r4.isError, false);
