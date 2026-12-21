@@ -3,7 +3,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { NodeReplRuntime } from "../src/node-repl.ts";
+import { DEFAULT_CELL_TIMEOUT_SECONDS, DEFAULT_MAX_VIEW_CHARS, NodeReplRuntime, resolveMaxViewChars } from "../src/node-repl.ts";
+import { DEFAULT_MAX_MEMORY_MIB } from "../src/repl-memory.ts";
+import { buildCodemodeDescription, buildReplPromptGuidelines } from "../src/prompt.ts";
 
 const TINY_PNG_BASE64 =
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aRX0AAAAASUVORK5CYII=";
@@ -244,10 +246,19 @@ test("Node REPL deduplicates subprocess output and distinguishes text from binar
 	assert.match(resultText(asyncFail), /code:\s*4/);
 
 	const large = await runtime.execute(
-		'require("node:child_process").execSync("printf %12000s x; exit 2", { encoding: "utf8" })',
+		'require("node:child_process").execSync("printf \'FIRST_ERR\\n%12000s\\nLAST_ERR\' x; exit 2", { encoding: "utf8" })',
 	);
-	assert.match(resultText(large), /2000 more characters/);
+	assert.match(resultText(large), /FIRST_ERR/);
+	assert.match(resultText(large), /LAST_ERR/);
+	assert.match(resultText(large), /characters omitted/);
 	assert.ok(resultText(large).length < 12000);
+
+	const progressFail = await runtime.execute(
+		'require("node:child_process").execSync("printf \'step 1\\rstep 2\\rfinal step\\nerror detail\'; exit 3", { encoding: "utf8" })',
+	);
+	assert.equal(progressFail.isError, true);
+	assert.match(resultText(progressFail), /stdout:\nfinal step\nerror detail/);
+	assert.doesNotMatch(resultText(progressFail), /step 1|step 2/);
 
 	const binary = await runtime.execute(String.raw`require("node:child_process").execSync("printf '\\001\\002'; exit 1")`);
 	assert.match(resultText(binary), /stdout:.*2 bytes/);
@@ -400,7 +411,19 @@ test("Node REPL truncates output past maxViewChars and spills full output to out
 	assert.equal(dirname(savedPath), outputDir);
 	assert.equal(readFileSync(savedPath, "utf8"), "HEAD" + "x".repeat(5000) + "TAIL");
 	assert.match(resultText(big), /HEAD/);
-	assert.match(resultText(big), /Output truncated\. Full output saved to:/);
+	assert.match(resultText(big), /TAIL/);
+	assert.match(resultText(big), /Output truncated: 4508 characters omitted\. Full output saved to:/);
+
+	const multiline = await runtime.execute(
+		'console.log(Array.from({ length: 120 }, (_, i) => "line-" + String(i + 1).padStart(3, "0") + "-" + "a".repeat(20)).join("\\n"))',
+		{ maxViewChars: 600 },
+	);
+	assert.equal(multiline.details.truncated, true);
+	const multiText = resultText(multiline);
+	assert.match(multiText, /line-001-/);
+	assert.match(multiText, /line-120-/);
+	assert.match(multiText, /Output truncated: \d+ characters omitted \(lines \d+-\d+ of 120\)\. Full output saved to:/);
+	assert.equal(readFileSync(multiline.details.fullOutputPath, "utf8").split("\n").length, 120);
 });
 
 test("Node REPL rejects concurrent cell execution while busy instead of queuing", async (t) => {
@@ -658,4 +681,87 @@ test("Node REPL IPC handles non-cloneable tool args/results via JSON fallback an
 		r: { echoed: { n: 3 } },
 		names: ["alpha", "beta"],
 	});
+});
+
+test("Node REPL collapses bare CR progress frames, preserves CRLF & raw spill, and shares one budget across output and error", async (t) => {
+	const { runtime } = createRuntime(t);
+
+	// Progress bar frames collapse while CRLF line endings stay intact
+	const progress = await runtime.execute(
+		'process.stdout.write(Array.from({ length: 200 }, (_, i) => "\\rdownloading " + i + "%").join("") + "\\nfinished\\r\\nnext-line\\r\\n")',
+		{ maxViewChars: 200 },
+	);
+	assert.equal(progress.isError, undefined);
+	assert.equal(progress.details.truncated, false);
+	assert.equal(resultText(progress), "downloading 199%\nfinished\r\nnext-line");
+
+	// Spilled full output preserves raw uncollapsed frames
+	const rawSpill = await runtime.execute(
+		'process.stdout.write("frame1\\rframe2\\n" + "x".repeat(1000));',
+		{ maxViewChars: 200 },
+	);
+	assert.equal(rawSpill.details.truncated, true);
+	assert.match(resultText(rawSpill), /^frame2\n/);
+	assert.doesNotMatch(resultText(rawSpill), /frame1/);
+	assert.match(readFileSync(rawSpill.details.fullOutputPath, "utf8"), /^frame1\rframe2\n/);
+
+	// Error thrown after huge stdout must NEVER be swallowed by output truncation
+	const bigErr = await runtime.execute(
+		'console.log("OUT_HEAD\\n" + "x".repeat(4000) + "\\nOUT_TAIL"); throw new Error("FATAL_TAIL_SENTINEL");',
+		{ maxViewChars: 2000 },
+	);
+	assert.equal(bigErr.isError, true);
+	assert.equal(bigErr.details.truncated, true);
+	const bigErrText = resultText(bigErr);
+	assert.match(bigErrText, /OUT_HEAD/);
+	assert.match(bigErrText, /OUT_TAIL/);
+	assert.match(bigErrText, /Output truncated:/);
+	assert.doesNotMatch(bigErrText, /Error truncated:/);
+	assert.match(bigErrText, /FATAL_TAIL_SENTINEL/);
+	const bigErrSpill = readFileSync(bigErr.details.fullOutputPath, "utf8");
+	assert.match(bigErrSpill, /OUT_HEAD/);
+	assert.match(bigErrSpill, /FATAL_TAIL_SENTINEL/);
+
+	// When BOTH output and error are huge, they share one maxViewChars budget and one spill file
+	const bothHuge = await runtime.execute(
+		'console.log("OUT_A" + "x".repeat(2000) + "OUT_Z"); throw "ERR_A" + "z".repeat(2000) + "ERR_Z";',
+		{ maxViewChars: 400 },
+	);
+	assert.equal(bothHuge.isError, true);
+	assert.equal(bothHuge.details.truncated, true);
+	const bothText = resultText(bothHuge);
+	assert.match(bothText, /OUT_A/);
+	assert.match(bothText, /OUT_Z/);
+	assert.match(bothText, /ERR_A/);
+	assert.match(bothText, /ERR_Z/);
+	assert.match(bothText, /Output truncated:/);
+	assert.match(bothText, /Error truncated:/);
+	assert.ok(bothText.length < 1000, `Expected single shared budget, got ${bothText.length} chars`);
+	const bothSpill = readFileSync(bothHuge.details.fullOutputPath, "utf8");
+	assert.match(bothSpill, /OUT_A.*OUT_Z/);
+	assert.match(bothSpill, /ERR_A.*ERR_Z/);
+
+	// Pathological huge thrown string is middle-truncated & spilled while keeping both ends
+	const hugeThrow = await runtime.execute(
+		'throw "ERR_START:" + "z".repeat(4000) + ":ERR_END";',
+		{ maxViewChars: 400 },
+	);
+	assert.equal(hugeThrow.isError, true);
+	assert.equal(hugeThrow.details.truncated, true);
+	assert.match(resultText(hugeThrow), /ERR_START:/);
+	assert.match(resultText(hugeThrow), /:ERR_END/);
+	assert.match(resultText(hugeThrow), /Error truncated:/);
+
+	// Validation and prompt default parity (no repeated defaultTimeout in tool intro)
+	assert.equal(resolveMaxViewChars(undefined), DEFAULT_MAX_VIEW_CHARS);
+	assert.throws(() => resolveMaxViewChars(0), TypeError);
+	assert.throws(() => resolveMaxViewChars(-10), TypeError);
+	assert.throws(() => resolveMaxViewChars(12.5), TypeError);
+	assert.throws(() => resolveMaxViewChars("1000"), TypeError);
+
+	const defaultDesc = buildCodemodeDescription();
+	assert.doesNotMatch(defaultDesc, /default 300s/);
+	assert.match(defaultDesc, new RegExp(`Output over ${DEFAULT_MAX_VIEW_CHARS} characters is truncated\.`));
+	const defaultRules = buildReplPromptGuidelines().join("\n");
+	assert.match(defaultRules, new RegExp(`${DEFAULT_MAX_MEMORY_MIB} MiB`));
 });

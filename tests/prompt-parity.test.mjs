@@ -14,17 +14,25 @@ function asPi(text) {
 		.replaceAll("[opencode-repl-mode]", "[pi-repl-mode]");
 }
 
-test("tool intro lines match apart from the runtime name", () => {
-	assert.deepEqual(opencode.REPL_TOOL_INTRO_BASE.map(asPi), [...pi.REPL_TOOL_INTRO_BASE]);
+test("tool intro lines match apart from the runtime name (default and configured limits)", () => {
+	for (const opts of [{}, { maxViewChars: 16_000 }]) {
+		assert.deepEqual(
+			opencode.buildReplToolIntro(opts).map(asPi),
+			pi.buildReplToolIntro(opts),
+			JSON.stringify(opts),
+		);
+	}
 });
 
-test("guidelines are mode-independent and match across package-install settings", () => {
+test("guidelines are mode-independent and match across package-install and memory settings", () => {
 	for (const allowPackageInstall of [false, true]) {
-		assert.deepEqual(
-			opencode.buildReplPromptGuidelines({ allowPackageInstall }).map(asPi),
-			pi.buildReplPromptGuidelines({ allowPackageInstall }),
-			`allowPackageInstall=${allowPackageInstall}`,
-		);
+		for (const maxMemoryMiB of [undefined, 256]) {
+			assert.deepEqual(
+				opencode.buildReplPromptGuidelines({ allowPackageInstall, maxMemoryMiB }).map(asPi),
+				pi.buildReplPromptGuidelines({ allowPackageInstall, maxMemoryMiB }),
+				`allowPackageInstall=${allowPackageInstall}, maxMemoryMiB=${maxMemoryMiB}`,
+			);
+		}
 	}
 });
 

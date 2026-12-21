@@ -9,6 +9,7 @@ import { PassThrough } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { formatWithOptions, inspect, stripVTControlCharacters, types } from "node:util";
 import { Script } from "node:vm";
+import { collapseCarriageReturns, truncateMiddle } from "./output-format.mjs";
 import { defineToolGlobals, EMPTY_FROZEN_TOOLS, segmentsOf } from "./tools-proxy.mjs";
 
 const MAX_OUTPUT_CHARS = 16 * 1024 * 1024;
@@ -190,10 +191,9 @@ function formatSubprocessStream(name, value) {
 	// Commands can emit ANSI escapes even when our own inspector has colors disabled.
 	const text = stripVTControlCharacters(isBuffer ? value.toString("utf8") : value);
 	if (isBuffer && /[\x00-\x08\x0e-\x1f\x7f]/.test(text)) return `${name}: <binary, ${value.length} bytes>`;
-	// Keep util.inspect's default string bound even when rendering multiline text.
-	const limit = 10_000;
-	const omitted = text.length - limit;
-	const view = omitted > 0 ? `${text.slice(0, limit)}… [${omitted} more characters]` : text;
+	const cleaned = collapseCarriageReturns(text);
+	// Keep util.inspect's default string bound while preserving both start and end diagnostics.
+	const view = truncateMiddle(cleaned, 10_000).text;
 	return `${name}:\n${view}`;
 }
 

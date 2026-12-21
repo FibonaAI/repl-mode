@@ -110,8 +110,8 @@ function replayDeclaredTools(messages) {
 	const active = new Map();
 	for (const message of messages) {
 		if (message.role !== "system") continue;
-		for (const tool of message.toolsAdded ?? []) active.set(tool.name, tool);
 		for (const tool of message.toolsRemoved ?? []) active.delete(tool.name);
+		for (const tool of message.toolsAdded ?? []) active.set(tool.name, tool);
 	}
 	return active;
 }
@@ -152,6 +152,7 @@ async function createTestSession(
 		skills = [],
 		modelInput = ["text", "image"],
 		settings = {},
+		useDiskSettings = false,
 		flags = {},
 		agentDir: existingAgentDir,
 		cwd: existingCwd,
@@ -187,11 +188,17 @@ async function createTestSession(
 		additionalSkillPaths.push(skillDir);
 	}
 
-	const settingsManager = codingAgent.SettingsManager.inMemory({
+	const initialSettings = {
 		compaction: { enabled: false },
 		retry: { enabled: false },
 		...settings,
-	});
+	};
+	if (useDiskSettings) {
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify(initialSettings, null, 2));
+	}
+	const settingsManager = useDiskSettings
+		? codingAgent.SettingsManager.create(cwd, agentDir)
+		: codingAgent.SettingsManager.inMemory(initialSettings);
 	const modelRuntime = await codingAgent.ModelRuntime.create({
 		authPath: join(agentDir, "auth.json"),
 		modelsPath: null,
@@ -429,6 +436,8 @@ test("replMode.mode='on' keeps built-in & extension tools declared while replaci
 	assert.doesNotMatch(codemodeDesc, /- Environment:/);
 	assert.doesNotMatch(codemodeDesc, /Promise\.all/);
 	assert.match(codemodeDesc, /enters context/i);
+	assert.doesNotMatch(codemodeDesc, /default 300s/);
+	assert.match(codemodeDesc, /Output over 50000 characters is truncated\./);
 	assert.doesNotMatch(codemodeDesc, /\{ \.\.\. \}/);
 	assert.doesNotMatch(codemodeDesc, /final expressions are not printed/i);
 	assert.doesNotMatch(codemodeDesc, /to disk/i);
@@ -444,7 +453,7 @@ test("replMode.mode='on' keeps built-in & extension tools declared while replaci
 	assert.match(sections.rules ?? "", /Work efficiently: handle computation, data processing, multi-step orchestration, and independent async work \(`Promise\.all` \/ `Promise\.allSettled`\) in one cell to avoid unnecessary round trips\./);
 	assert.match(sections.rules ?? "", /Use persistent storage effectively: reuse data and functions across turns \(in the REPL or in files as appropriate\), offload large results to variables or files, and bring only the information you need into context\./);
 	assert.doesNotMatch(sections.rules ?? "", /Prefer `codemode` over chaining|use Node\.js modules/i);
-	assert.match(sections.rules ?? "", /The REPL has a memory limit and is killed and reset if exceeded/);
+	assert.match(sections.rules ?? "", /The REPL has a memory limit \(512 MiB\) and is killed and reset if exceeded/);
 	assert.match(sections.rules ?? "", /Subprocesses have no default timeout:/);
 	assert.match(sections.rules ?? "", /Context compaction only summarizes conversation history/);
 	assert.doesNotMatch(sections.rules ?? "", /\{ \.\.\. \}/);
@@ -1366,7 +1375,7 @@ test("pi-repl-mode exposes optional timeout parameter (default 300s), enforces p
 	assert.equal(toolResults[0].isError, true);
 	assert.equal(toolResults[0].details.timedOut, true);
 	assert.equal(toolResults[0].details.replReset, undefined);
-	assert.match(messageText(toolResults[0]), /timed out after 150 ms/i);
+	assert.match(messageText(toolResults[0]), /timed out after 0\.15s/i);
 	assert.match(messageText(toolResults[0]), /state was preserved/i);
 
 	assert.equal(toolResults[1].isError, false);
@@ -2435,4 +2444,143 @@ test("disabling codemode via setActiveToolsByName clears <codemode> section and 
 	assert.deepEqual([...declared2.keys()].sort(), ["bash", "read"]);
 	const sections2 = replayPromptSections(seenContexts[1].messages);
 	assert.equal(sections2.codemode, undefined);
+});
+
+test("replMode.defaultTimeout, maxViewChars, and maxMemoryMiB surface once to the model and enforce truncation", async (t) => {
+	const { session, seenContexts } = await createTestSession(t, {
+		initialActiveToolNames: ["read", "bash", "codemode"],
+		settings: {
+			replMode: {
+				mode: "pure",
+				defaultTimeout: 45,
+				maxViewChars: 300,
+				maxMemoryMiB: 256,
+			},
+		},
+		steps: [
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-big-out",
+						name: "codemode",
+						arguments: {
+							code: 'console.log("BEGIN_MARK\\n" + "y".repeat(2000) + "\\nEND_MARK");',
+						},
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "done" }], stopReason: "stop" },
+		],
+	});
+
+	await session.prompt("check configured limits", { expandPromptTemplates: false });
+	const declared = replayDeclaredTools(seenContexts[0].messages);
+	const codemodeTool = declared.get("codemode");
+	assert.doesNotMatch(codemodeTool.description, /default 45s/);
+	assert.match(codemodeTool.description, /Output over 300 characters is truncated\./);
+	assert.match(codemodeTool.parameters.properties.timeout.description, /default 45/);
+
+	const sections = replayPromptSections(seenContexts[0].messages);
+	assert.match(sections.rules ?? "", /memory limit \(256 MiB\)/);
+
+	const results = session.messages.filter((m) => m.role === "toolResult");
+	assert.equal(results.length, 1);
+	assert.equal(results[0].isError, false);
+	assert.equal(results[0].details.truncated, true);
+	assert.match(messageText(results[0]), /BEGIN_MARK/);
+	assert.match(messageText(results[0]), /END_MARK/);
+	assert.match(messageText(results[0]), /Output truncated:/);
+});
+
+test("freeform description mentions custom defaultTimeout once, /reload preserves REPL on maxViewChars change, and invalid limits never crash extension load", async (t) => {
+	// 1. Freeform description states defaultTimeout once and maxViewChars once
+	const ff = await createTestSession(t, {
+		initialActiveToolNames: ["read", "bash", "codemode"],
+		settings: { replMode: { mode: "pure", toolProtocol: "freeform", defaultTimeout: 45, maxViewChars: 12000 } },
+		steps: [{ content: [{ type: "text", text: "ok" }], stopReason: "stop" }],
+	});
+	await ff.session.prompt("check freeform timeout description", { expandPromptTemplates: false });
+	const cm = replayDeclaredTools(ff.seenContexts[0].messages).get("codemode");
+	assert.match(cm.description, /\/\/ @options: \{"timeout": <seconds>\}.*45s default cell timeout\./);
+	assert.equal(cm.description.match(/45/g)?.length, 1);
+	assert.match(cm.description, /Output over 12000 characters is truncated\./);
+
+	// 2. Changing replMode.maxViewChars across /reload preserves live REPL state and applies the new limit immediately
+	const rel = await createTestSession(t, {
+		initialActiveToolNames: ["read", "bash", "codemode"],
+		useDiskSettings: true,
+		settings: { replMode: { mode: "pure", maxViewChars: 5000 } },
+		steps: [
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-seed",
+						name: "codemode",
+						arguments: { code: "var kept = 777; console.log(process.pid);" },
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "seeded" }], stopReason: "stop" },
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-after-reload",
+						name: "codemode",
+						arguments: { code: 'console.log("PID=" + process.pid + ",KEPT=" + kept + "\\n" + "w".repeat(1200) + "\\nTAIL_OK");' },
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "done" }], stopReason: "stop" },
+		],
+	});
+	await rel.session.prompt("seed", { expandPromptTemplates: false });
+	const pid1 = Number(messageText(rel.session.messages.filter((m) => m.role === "toolResult")[0]).trim());
+	writeFileSync(
+		join(rel.agentDir, "settings.json"),
+		JSON.stringify({ compaction: { enabled: false }, retry: { enabled: false }, replMode: { mode: "pure", maxViewChars: 300 } }),
+	);
+	await rel.session.reload();
+	await rel.session.prompt("after maxViewChars reload", { expandPromptTemplates: false });
+	const cmAfter = replayDeclaredTools(rel.seenContexts[2].messages).get("codemode");
+	assert.match(cmAfter.description, /Output over 300 characters is truncated\./);
+	const r2 = rel.session.messages.filter((m) => m.role === "toolResult")[1];
+	assert.equal(r2.isError, false);
+	assert.equal(r2.details.truncated, true);
+	assert.match(messageText(r2), new RegExp(`PID=${pid1},KEPT=777`));
+	assert.match(messageText(r2), /TAIL_OK/);
+	assert.match(messageText(r2), /Output truncated:/);
+
+	// 3. Invalid maxViewChars or maxMemoryMiB must not break extension loading or prompt building
+	const bad = await createTestSession(t, {
+		initialActiveToolNames: ["read", "bash", "codemode"],
+		settings: { replMode: { mode: "pure", maxViewChars: -5, maxMemoryMiB: "invalid" } },
+		steps: [
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-bad-cfg",
+						name: "codemode",
+						arguments: { code: "console.log(1)" },
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "handled" }], stopReason: "stop" },
+		],
+	});
+	await bad.session.prompt("test invalid limits", { expandPromptTemplates: false });
+	const badTool = replayDeclaredTools(bad.seenContexts[0].messages).get("codemode");
+	assert.match(badTool.description, /Output over 50000 characters is truncated\./);
+	const badSections = replayPromptSections(bad.seenContexts[0].messages);
+	assert.match(badSections.rules ?? "", /memory limit \(512 MiB\)/);
+	const badResult = bad.session.messages.filter((m) => m.role === "toolResult")[0];
+	assert.equal(badResult.isError, true);
+	assert.match(messageText(badResult), /replMode\.maxViewChars must be a positive integer/);
 });

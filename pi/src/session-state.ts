@@ -15,6 +15,7 @@ const RUNTIME_SOURCE_PATHS = [
 	fileURLToPath(new URL("./vendor/pi-codemode/names.js", import.meta.url)),
 	fileURLToPath(new URL("./repl-memory.ts", import.meta.url)),
 	fileURLToPath(new URL("./images.ts", import.meta.url)),
+	fileURLToPath(new URL("./output-format.mjs", import.meta.url)),
 ];
 
 export interface AliveCompactionSummary {
@@ -103,7 +104,7 @@ export function canAdoptReloadHandoff(
 		envDir: string | undefined;
 		outputDir: string;
 		defaultTimeout: number;
-		maxMemoryMiB: number;
+		maxMemoryMiB: number | undefined;
 	},
 ): boolean {
 	return (
@@ -115,6 +116,7 @@ export function canAdoptReloadHandoff(
 		handoff.envDir === expected.envDir &&
 		handoff.outputDir === expected.outputDir &&
 		handoff.defaultTimeout === expected.defaultTimeout &&
+		expected.maxMemoryMiB !== undefined &&
 		handoff.runtime.maxMemoryMiB === expected.maxMemoryMiB &&
 		handoff.fingerprint === getRuntimeFingerprint()
 	);

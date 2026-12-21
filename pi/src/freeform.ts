@@ -1,3 +1,5 @@
+import { DEFAULT_CELL_TIMEOUT_SECONDS } from "./node-repl.ts";
+
 /** OpenAI Responses custom tools carry one raw string. JavaScript syntax is checked by the REPL. */
 export const REPL_FREEFORM_SAMPLING = {
 	type: "grammar",
@@ -5,8 +7,9 @@ export const REPL_FREEFORM_SAMPLING = {
 SOURCE: /[\s\S]+/` },
 } as const;
 
-export const FREEFORM_INPUT_DESCRIPTION =
-	'Raw JavaScript input may start with `// @options: {"timeout": 300}` to set the cell timeout in seconds.';
+export function buildFreeformInputDescription(defaultTimeout = DEFAULT_CELL_TIMEOUT_SECONDS): string {
+	return `Raw JavaScript input may start with \`// @options: {"timeout": <seconds>}\` to override the ${defaultTimeout}s default cell timeout.`;
+}
 
 /** The header is a JS comment; leave it in place to preserve source and line numbers. */
 export function readFreeformTimeout(code: string): number | undefined {

@@ -10,7 +10,7 @@ import {
 	stripSourceMapComment,
 	VENDORED_FILES,
 } from "../scripts/sync-pi-codemode.mjs";
-import { FREEFORM_INPUT_DESCRIPTION } from "../src/freeform.ts";
+import { buildFreeformInputDescription } from "../src/freeform.ts";
 import {
 	createReplCodemodeSection,
 	getScriptReach,
@@ -180,7 +180,7 @@ test("prepareReplLoadout falls back to embedding catalog in codemode.description
 		freeform: true,
 	});
 	assert.deepEqual(onlyChanges.hiddenDeclarations?.sort(), ["custom_note", "read"]);
-	assert.ok((onlyChanges.descriptions.codemode ?? "").startsWith(FREEFORM_INPUT_DESCRIPTION));
+	assert.ok((onlyChanges.descriptions.codemode ?? "").startsWith(buildFreeformInputDescription()));
 	assert.match(onlyChanges.descriptions.codemode ?? "", /### `read`/);
 	assert.match(onlyChanges.descriptions.codemode ?? "", /### `custom_note`/);
 	assert.match(onlyChanges.descriptions.codemode ?? "", /Tools scripts can call: helper_tool/);

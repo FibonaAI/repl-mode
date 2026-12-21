@@ -65,6 +65,7 @@ Inside `codemode`, Pi built-in, MCP, and extension tools are called via `tools.<
 | `toolProtocol` | `"json"` | `json` or `freeform` for `codemode` calls. |
 | `inlineBudget` | `0` | Estimated tokens for inlining non-direct `codemode` tool declarations in `<codemode>` (active `direct` tools hidden in `only`/`pure` are always inlined). |
 | `defaultTimeout` | `300` | Seconds per cell. |
+| `maxViewChars` | `50000` | Max inline output characters; longer output is truncated and saved to a file. |
 | `maxMemoryMiB` | `512` | REPL memory limit in MiB. Exceeding it resets the REPL. |
 | `allowPackageInstall` | `false` | Allow package installs in `$REPL_ENV`. |
 | `envDir` | `<agentDir>/pi-repl-mode/env` | Directory for REPL packages. |
