@@ -65,6 +65,7 @@ pi install npm:pi-repl-mode
 | `toolProtocol` | `"json"` | `codemode` 调用格式：`json` 或 `freeform`。 |
 | `inlineBudget` | `0` | `<codemode>` 中内联非直出 `codemode` 工具声明的估算 token 预算（`only`/`pure` 模式下隐藏的直出工具始终强制内联）。 |
 | `defaultTimeout` | `300` | 每个 cell 的超时秒数。 |
+| `maxViewChars` | `50000` | 单次内联输出的最大字符数，超出时截断并保存完整输出。 |
 | `maxMemoryMiB` | `512` | REPL 内存上限（MiB），超过后重置 REPL。 |
 | `allowPackageInstall` | `false` | 是否允许在 `$REPL_ENV` 里安装包。 |
 | `envDir` | `<agentDir>/pi-repl-mode/env` | REPL 包的安装目录。 |

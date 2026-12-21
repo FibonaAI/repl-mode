@@ -4,7 +4,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BunReplRuntime } from "../src/bun-repl.mjs";
+import { BunReplRuntime, DEFAULT_CELL_TIMEOUT_SECONDS, DEFAULT_MAX_VIEW_CHARS, resolveMaxViewChars } from "../src/bun-repl.mjs";
+import { DEFAULT_MAX_MEMORY_MIB } from "../src/repl-memory.mjs";
+import { buildCodemodeDescription, buildReplPromptGuidelines } from "../src/prompt.mjs";
 import { buildReplToolCatalogSync, createReplToolBridge } from "../src/bridge.mjs";
 import { buildCatalogState, runCatalogSearch } from "../src/tools-proxy.mjs";
 import { createReplModePlugin, normalizeOptions, replaceBuiltInCodeModeInSystem } from "../src/index.mjs";
@@ -154,10 +156,19 @@ test("Bun REPL deduplicates subprocess output and distinguishes text from binary
   assert.match(asyncFail.content, /code:\s*4/);
 
   const large = await runtime.execute(
-    'require("node:child_process").execSync("printf %12000s x; exit 2", { encoding: "utf8" })',
+    'require("node:child_process").execSync("printf \'FIRST_ERR\\n%12000s\\nLAST_ERR\' x; exit 2", { encoding: "utf8" })',
   );
-  assert.match(large.content, /2000 more characters/);
+  assert.match(large.content, /FIRST_ERR/);
+  assert.match(large.content, /LAST_ERR/);
+  assert.match(large.content, /characters omitted/);
   assert.ok(large.content.length < 12000);
+
+  const progressFail = await runtime.execute(
+    'require("node:child_process").execSync("printf \'step 1\\rstep 2\\rfinal step\\nerror detail\'; exit 3", { encoding: "utf8" })',
+  );
+  assert.equal(progressFail.isError, true);
+  assert.match(progressFail.content, /stdout:\nfinal step\nerror detail/);
+  assert.doesNotMatch(progressFail.content, /step 1|step 2/);
 
   const binary = await runtime.execute(String.raw`require("node:child_process").execSync("printf '\\001\\002'; exit 1")`);
   assert.match(binary.content, /stdout:.*2 bytes/);
@@ -1083,6 +1094,98 @@ test("tools-proxy preserves loose aliases for punctuation tool IDs and callable 
     assert.ok(parsed.discovered.includes("tools.read.lookup_code"));
   } finally {
     await runtime.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("BunReplRuntime collapses bare CR progress frames, preserves CRLF & raw spill, shares one budget, and handles spill failures", { skip: !BUN_BIN }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oc-repl-fmt-"));
+  const runtime = new BunReplRuntime({ cwd: dir, bunBin: BUN_BIN, outputDir: join(dir, "out"), maxViewChars: 400 });
+  const badOutFile = join(dir, "not-a-dir");
+  writeFileSync(badOutFile, "file");
+  const badSpillRuntime = new BunReplRuntime({ cwd: dir, bunBin: BUN_BIN, outputDir: badOutFile, maxViewChars: 100 });
+  try {
+    const progress = await runtime.execute(
+      'process.stdout.write(Array.from({ length: 200 }, (_, i) => "\\rdownloading " + i + "%").join("") + "\\nfinished\\r\\nnext-line\\r\\n");',
+      { maxViewChars: 200 },
+    );
+    assert.equal(progress.isError, false);
+    assert.equal(progress.details.truncated, false);
+    assert.equal(progress.content, "downloading 199%\nfinished\r\nnext-line");
+
+    const rawSpill = await runtime.execute(
+      'process.stdout.write("frame1\\rframe2\\n" + "x".repeat(1000));',
+      { maxViewChars: 200 },
+    );
+    assert.equal(rawSpill.details.truncated, true);
+    assert.match(rawSpill.content, /^frame2\n/);
+    assert.doesNotMatch(rawSpill.content, /frame1/);
+    assert.match(readFileSync(rawSpill.details.fullOutputPath, "utf8"), /^frame1\rframe2\n/);
+
+    const multi = await runtime.execute(
+      'console.log(Array.from({ length: 120 }, (_, i) => "line-" + String(i + 1).padStart(3, "0") + "-" + "a".repeat(20)).join("\\n"));',
+      { maxViewChars: 600 },
+    );
+    assert.equal(multi.isError, false);
+    assert.equal(multi.details.truncated, true);
+    assert.match(multi.content, /line-001-/);
+    assert.match(multi.content, /line-120-/);
+    assert.match(multi.content, /Output truncated: \d+ characters omitted \(lines \d+-\d+ of 120\)\. Full output saved to:/);
+    assert.equal(readFileSync(multi.details.fullOutputPath, "utf8").split("\n").length, 120);
+
+    const bigErr = await runtime.execute(
+      'console.log("OUT_HEAD\\n" + "x".repeat(4000) + "\\nOUT_TAIL"); throw new Error("FATAL_TAIL_SENTINEL");',
+      { maxViewChars: 2000 },
+    );
+    assert.equal(bigErr.isError, true);
+    assert.equal(bigErr.details.truncated, true);
+    assert.match(bigErr.content, /OUT_HEAD/);
+    assert.match(bigErr.content, /OUT_TAIL/);
+    assert.doesNotMatch(bigErr.content, /Error truncated:/);
+    assert.match(bigErr.content, /FATAL_TAIL_SENTINEL/);
+
+    const bothHuge = await runtime.execute(
+      'console.log("OUT_A" + "x".repeat(2000) + "OUT_Z"); throw "ERR_A" + "z".repeat(2000) + "ERR_Z";',
+    );
+    assert.equal(bothHuge.isError, true);
+    assert.equal(bothHuge.details.truncated, true);
+    assert.match(bothHuge.content, /OUT_A/);
+    assert.match(bothHuge.content, /OUT_Z/);
+    assert.match(bothHuge.content, /ERR_A/);
+    assert.match(bothHuge.content, /ERR_Z/);
+    assert.ok(bothHuge.content.length < 1000, `Expected single shared budget, got ${bothHuge.content.length} chars`);
+    const bothSpill = readFileSync(bothHuge.details.fullOutputPath, "utf8");
+    assert.match(bothSpill, /OUT_A.*OUT_Z/);
+    assert.match(bothSpill, /ERR_A.*ERR_Z/);
+
+    const hugeThrow = await runtime.execute('throw "ERR_START:" + "z".repeat(4000) + ":ERR_END";');
+    assert.equal(hugeThrow.isError, true);
+    assert.equal(hugeThrow.details.truncated, true);
+    assert.match(hugeThrow.content, /ERR_START:/);
+    assert.match(hugeThrow.content, /:ERR_END/);
+    assert.match(hugeThrow.content, /Error truncated:/);
+
+    // Failed spill must NOT populate details.fullOutputPath with a non-existent path
+    const failedSpill = await badSpillRuntime.execute('console.log("A" + "q".repeat(500) + "Z");');
+    assert.equal(failedSpill.details.truncated, true);
+    assert.equal(failedSpill.details.fullOutputPath, undefined);
+    assert.match(failedSpill.content, /Could not save full output:/);
+
+    assert.equal(resolveMaxViewChars(undefined), DEFAULT_MAX_VIEW_CHARS);
+    assert.throws(() => resolveMaxViewChars(0), TypeError);
+    assert.throws(() => resolveMaxViewChars(-1), TypeError);
+    assert.throws(() => resolveMaxViewChars(1.5), TypeError);
+    assert.throws(() => normalizeOptions({}, { maxViewChars: 0 }), TypeError);
+    assert.equal(normalizeOptions({}, { maxViewChars: 12_000 }).maxViewChars, 12_000);
+
+    const defaultDesc = buildCodemodeDescription();
+    assert.doesNotMatch(defaultDesc, /default 300s/);
+    assert.match(defaultDesc, new RegExp(`Output over ${DEFAULT_MAX_VIEW_CHARS} characters is truncated\.`));
+    const defaultRules = buildReplPromptGuidelines().join("\n");
+    assert.match(defaultRules, new RegExp(`${DEFAULT_MAX_MEMORY_MIB} MiB`));
+  } finally {
+    await runtime.close();
+    await badSpillRuntime.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

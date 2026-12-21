@@ -907,3 +907,37 @@ test("opencode-repl-mode covers keepTopLevelTools, inlineBudget > 0, plugin pinn
     rmSync(extraPluginDir, { recursive: true, force: true });
   }
 });
+
+test("opencode-repl-mode exposes defaultTimeout, maxViewChars, and maxMemoryMiB to the model and enforces maxViewChars", { skip: !OPENCODE_BIN }, async () => {
+  let run;
+  try {
+    run = await runOpenCodeWithMockServer({
+      pluginOptions: { defaultTimeout: 45, maxViewChars: 300, maxMemoryMiB: 256 },
+      scriptTurns: [
+        {
+          toolCall: {
+            name: "codemode",
+            args: { code: 'console.log("BEGIN_MARK\\n" + "y".repeat(2000) + "\\nEND_MARK");' },
+          },
+        },
+        { text: "limits ok" },
+      ],
+    });
+    assert.equal(run.exitCode, 0, run.stderr);
+    const req0 = run.primaryRequests[0];
+    const cmTool = req0.tools.find((t) => t.name === "codemode");
+    assert.doesNotMatch(cmTool?.description ?? "", /default 45s/);
+    assert.match(cmTool?.description ?? "", /Output over 300 characters is truncated\./);
+    assert.match(cmTool?.parameters?.properties?.timeout?.description ?? "", /default 45/);
+    const sysText = req0.input.filter((m) => m.role === "developer" || m.role === "system").map((m) => JSON.stringify(m)).join("\n");
+    assert.match(sysText, /memory limit \(256 MiB\)/);
+
+    const outItem = run.primaryRequests[1].input.find((m) => m.type === "function_call_output");
+    const output = String(outItem?.output ?? "");
+    assert.match(output, /BEGIN_MARK/);
+    assert.match(output, /END_MARK/);
+    assert.match(output, /Output truncated:/);
+  } finally {
+    if (run) rmSync(run.env.root, { recursive: true, force: true });
+  }
+});

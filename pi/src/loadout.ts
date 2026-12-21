@@ -5,7 +5,7 @@ import type {
 	ToolLoadout,
 	ToolLoadoutChanges,
 } from "@earendil-works/pi-coding-agent";
-import { FREEFORM_INPUT_DESCRIPTION } from "./freeform.ts";
+import { buildFreeformInputDescription } from "./freeform.ts";
 import { buildCodemodeDescription, CODEMODE_TOOL_NAME, type ReplMode } from "./prompt.ts";
 import { describeToolOutput, toCodemodeIdentifier } from "./vendor/pi-codemode/declarations.js";
 import {
@@ -153,6 +153,8 @@ export interface PrepareReplLoadoutOptions {
 	mode: ReplMode;
 	freeform?: boolean;
 	inlineBudget?: number;
+	defaultTimeout?: number;
+	maxViewChars?: number;
 	/**
 	 * When true (Pi 1.9+ with `systemPromptOptions.sections`), the catalog lives in the `<codemode>`
 	 * system prompt section and `codemode.description` stays fixed. Set false to fall back to
@@ -213,10 +215,11 @@ export function prepareReplLoadout(loadout: ToolLoadout, options: PrepareReplLoa
 
 	descriptions[CODEMODE_TOOL_NAME] = buildCodemodeDescription(fallbackSection, {
 		hasCallableTools: exposedCallable.length > 0 || pending.length > 0,
+		maxViewChars: options.maxViewChars,
 	});
 
 	if (options.freeform) {
-		descriptions[CODEMODE_TOOL_NAME] = `${FREEFORM_INPUT_DESCRIPTION}\n${descriptions[CODEMODE_TOOL_NAME]}`;
+		descriptions[CODEMODE_TOOL_NAME] = `${buildFreeformInputDescription(options.defaultTimeout)}\n${descriptions[CODEMODE_TOOL_NAME]}`;
 	}
 
 	const listedDirect = options.listedDirectTools;

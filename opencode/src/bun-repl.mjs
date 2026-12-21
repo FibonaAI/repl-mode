@@ -5,11 +5,19 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { finalizeCapturedImages } from "./images.mjs";
+import {
+  collapseCarriageReturns,
+  DEFAULT_MAX_VIEW_CHARS,
+  formatOmittedRange,
+  formatTimeoutSeconds,
+  splitOutputErrorBudgets,
+  truncateMiddle,
+} from "./output-format.mjs";
 import { buildReplResetNote } from "./prompt.mjs";
 import { memoryLimitReason, resolveMaxMemoryMiB, watchReplMemory } from "./repl-memory.mjs";
 
+export { DEFAULT_MAX_VIEW_CHARS };
 export const DEFAULT_CELL_TIMEOUT_SECONDS = 300;
-export const DEFAULT_MAX_VIEW_CHARS = 50_000;
 const MAX_TIMER_MS = 2_147_483_647;
 const STARTUP_TIMEOUT_MS = 15_000;
 const MAX_STDERR_TAIL_BYTES = 4096;
@@ -85,20 +93,12 @@ export function ensureReplEnvDir(envDir, bunBin) {
   return resolvedEnv;
 }
 
-function sliceHeadSafe(text, maxUnits) {
-  if (maxUnits <= 0 || text.length <= maxUnits) return text.slice(0, Math.max(0, maxUnits));
-  let end = maxUnits;
-  const last = text.charCodeAt(end - 1);
-  if (last >= 0xd800 && last <= 0xdbff) end -= 1;
-  return text.slice(0, end);
-}
-
-function sliceTailSafe(text, maxUnits) {
-  if (maxUnits <= 0 || text.length <= maxUnits) return text.slice(Math.max(0, text.length - Math.max(0, maxUnits)));
-  let start = text.length - maxUnits;
-  const first = text.charCodeAt(start);
-  if (first >= 0xdc00 && first <= 0xdfff) start += 1;
-  return text.slice(start);
+export function resolveMaxViewChars(value) {
+  if (value === undefined || value === null) return DEFAULT_MAX_VIEW_CHARS;
+  if (typeof value !== "number" || !Number.isInteger(value) || value <= 0) {
+    throw new TypeError("opencode-repl-mode maxViewChars must be a positive integer");
+  }
+  return value;
 }
 
 function renderTextOutputs(items) {
@@ -118,24 +118,53 @@ function renderTextOutputs(items) {
       endsWithNewline = item.text.charCodeAt(item.text.length - 1) === 10;
     }
   }
-  if (hasText && endsWithNewline) out = out.slice(0, -1);
+  if (hasText && endsWithNewline) out = out.endsWith("\r\n") ? out.slice(0, -2) : out.slice(0, -1);
   return { text: out, hasText };
 }
 
-function truncateTextView(text, outputDir, maxViewChars) {
-  if (text.length <= maxViewChars) return { text, truncated: false, fullOutputPath: undefined };
-  mkdirSync(outputDir, { recursive: true });
-  const fullOutputPath = join(outputDir, `${randomUUID()}.txt`);
-  writeFileSync(fullOutputPath, text, "utf8");
-  const headChars = Math.floor(maxViewChars * 0.4);
-  const tailChars = Math.max(0, maxViewChars - headChars);
-  const omitted = text.length - headChars - tailChars;
-  const notice = `\n\n[Output truncated: ${omitted} characters omitted. Full output saved to ${fullOutputPath}]\n\n`;
-  return {
-    text: sliceHeadSafe(text, headChars) + notice + sliceTailSafe(text, tailChars),
-    truncated: true,
-    fullOutputPath,
-  };
+function formatCellTextView(rawOutput, rawError, outputDir, maxViewChars) {
+  const viewOutput = collapseCarriageReturns(rawOutput);
+  const viewError = collapseCarriageReturns(rawError);
+  const { outputBudget, errorBudget, needsTruncation } = splitOutputErrorBudgets(
+    viewOutput.length,
+    viewError.length,
+    maxViewChars,
+  );
+  if (!needsTruncation) {
+    return { outputText: viewOutput, errorText: viewError, truncated: false, fullOutputPath: undefined };
+  }
+
+  const rawToSpill = rawOutput && rawError ? `${rawOutput}\n${rawError}` : (rawOutput || rawError);
+  let fullOutputPath;
+  let spillSuffix = "";
+  try {
+    mkdirSync(outputDir, { recursive: true });
+    const spillPath = join(outputDir, `${randomUUID()}.txt`);
+    writeFileSync(spillPath, rawToSpill, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    fullOutputPath = spillPath;
+    spillSuffix = `. Full output saved to: ${spillPath}`;
+  } catch (saveErr) {
+    spillSuffix = `. Could not save full output: ${saveErr instanceof Error ? saveErr.message : String(saveErr)}`;
+  }
+
+  const outputText =
+    viewOutput.length > outputBudget
+      ? truncateMiddle(
+          viewOutput,
+          outputBudget,
+          (info) => `[Output truncated: ${formatOmittedRange(info)}${spillSuffix}]`,
+        ).text
+      : viewOutput;
+  const errorText =
+    viewError.length > errorBudget
+      ? truncateMiddle(
+          viewError,
+          errorBudget,
+          (info) => `[Error truncated: ${formatOmittedRange(info)}${spillSuffix}]`,
+        ).text
+      : viewError;
+
+  return { outputText, errorText, truncated: true, fullOutputPath };
 }
 
 function appendTextSection(existing, section) {
@@ -170,7 +199,7 @@ export class BunReplRuntime {
     this.cwd = resolve(options.cwd ?? process.cwd());
     this.bunBin = options.bunBin || process.env.OPENCODE_REPL_BUN_BIN || process.execPath;
     this.defaultTimeout = options.defaultTimeout === undefined ? DEFAULT_CELL_TIMEOUT_SECONDS : options.defaultTimeout;
-    this.maxViewChars = options.maxViewChars ?? DEFAULT_MAX_VIEW_CHARS;
+    this.maxViewChars = resolveMaxViewChars(options.maxViewChars);
     this.cellsFile = options.cellsFile ? resolve(options.cellsFile) : undefined;
     this.onUnexpectedExit = options.onUnexpectedExit;
     this.maxMemoryMiB = resolveMaxMemoryMiB(options.maxMemoryMiB);
@@ -465,7 +494,7 @@ export class BunReplRuntime {
     }
 
     const source = String(code ?? "");
-    const maxViewChars = options.maxViewChars ?? this.maxViewChars;
+    const maxViewChars = options.maxViewChars === undefined ? this.maxViewChars : resolveMaxViewChars(options.maxViewChars);
     const timeoutSeconds =
       typeof options.timeout === "number" && Number.isFinite(options.timeout) && options.timeout > 0
         ? options.timeout
@@ -567,13 +596,18 @@ export class BunReplRuntime {
               ? finalizeCapturedImages(capturedImages, { outputDir: this.outputDir })
               : { blocks: [], notes: [], savedPaths: [], imageCount: 0 };
 
-          const view = truncateTextView(rawText, this.outputDir, maxViewChars);
-          let combinedText = view.text;
+          const {
+            outputText,
+            errorText,
+            truncated: anyTruncated,
+            fullOutputPath,
+          } = formatCellTextView(rawText, !ok && error ? error : "", this.outputDir, maxViewChars);
+          let combinedText = outputText;
           if (finalizedImages.notes.length > 0) {
             combinedText = appendTextSection(combinedText, finalizedImages.notes.join("\n"));
           }
-          if (!ok && error) {
-            combinedText = appendTextSection(combinedText, error);
+          if (errorText) {
+            combinedText = appendTextSection(combinedText, errorText);
           }
           if (replResetReason) {
             combinedText = appendTextSection(
@@ -599,8 +633,8 @@ export class BunReplRuntime {
             calls: options.calls ?? [],
             aborted: active.aborted,
             timedOut: active.timedOut,
-            truncated: view.truncated,
-            ...(view.fullOutputPath ? { fullOutputPath: view.fullOutputPath } : {}),
+            truncated: anyTruncated,
+            ...(fullOutputPath ? { fullOutputPath } : {}),
             ...(!ok && error ? { error } : {}),
             ...(replResetReason ? { replReset: true, replResetReason } : {}),
             ...(finalizedImages.imageCount > 0 ? { imageCount: finalizedImages.imageCount } : {}),
@@ -613,7 +647,7 @@ export class BunReplRuntime {
             startedAt,
             finishedAt: new Date().toISOString(),
             timeout_seconds: timeoutSeconds,
-            full_output_path: view.fullOutputPath ?? null,
+            full_output_path: fullOutputPath ?? null,
             aborted: active.aborted,
             timedOut: active.timedOut,
             code_length: source.length,
@@ -636,10 +670,11 @@ export class BunReplRuntime {
         timer = setTimeout(() => {
           if (active.settled) return;
           active.timedOut = true;
+          const timeoutLabel = formatTimeoutSeconds(timeoutSeconds);
           startInterrupt(
-            `REPL cell timed out after ${timeoutSeconds}s; partial effects may remain, and existing REPL state was preserved.`,
-            `REPL cell timed out after ${timeoutSeconds}s.`,
-            `timed out after ${timeoutSeconds}s (REPL did not respond to interrupt)`,
+            `REPL cell timed out after ${timeoutLabel}; partial effects may remain, and existing REPL state was preserved.`,
+            `REPL cell timed out after ${timeoutLabel}.`,
+            `timed out after ${timeoutLabel} (REPL did not respond to interrupt)`,
           );
         }, timeoutMs);
         timer.unref?.();

@@ -124,6 +124,7 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 				outputDir: config.resolveOutputDir(ctx),
 				defaultTimeout: config.getEffectiveDefaultTimeout(),
 				maxMemoryMiB: config.getEffectiveMaxMemoryMiB(),
+				maxViewChars: config.getEffectiveMaxViewChars(),
 				onUnexpectedExit: handleUnexpectedExit,
 			});
 			return runtime;
@@ -158,11 +159,14 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 			label: CODEMODE_TOOL_NAME,
 			exposure: "model-only",
 			executionMode: "sequential",
-			description: buildCodemodeDescription(),
+			description: buildCodemodeDescription("", {
+				maxViewChars: config.getSafeMaxViewChars(),
+			}),
 			promptSnippet: REPL_PROMPT_SNIPPET,
 			get promptGuidelines() {
 				return buildReplPromptGuidelines({
 					allowPackageInstall: config.isPackageInstallAllowed(),
+					maxMemoryMiB: config.getSafeMaxMemoryMiB(),
 				});
 			},
 			get constrainedSampling() {
@@ -175,6 +179,8 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 					freeform: config.useFreeform(),
 					mode: config.getEffectiveMode(),
 					inlineBudget: config.getEffectiveInlineBudget(),
+					defaultTimeout: config.getEffectiveDefaultTimeout(),
+					maxViewChars: config.getSafeMaxViewChars(),
 					usePromptSection: supportsPromptSections !== false,
 					listedDirectTools,
 					pendingNamespaces: config.getPendingNamespaces(),
@@ -234,6 +240,7 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 					};
 				}
 				const timeoutMs = Math.max(1, Math.round((rawTimeout ?? config.getEffectiveDefaultTimeout()) * 1000));
+				const maxViewChars = config.getEffectiveMaxViewChars();
 
 				const currentRuntime = ensureRuntime(ctx);
 				const calls: ReplNestedCallRecord[] = [];
@@ -273,6 +280,7 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 				const result = await currentRuntime.execute(rawCode, {
 					id: toolCallId,
 					timeoutMs,
+					maxViewChars,
 					signal,
 					toolBridge,
 					calls,
@@ -315,13 +323,19 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 
 			const handoff = takeReloadHandoff(sessionId);
 			if (handoff) {
+				let effectiveMaxMemoryMiB: number | undefined;
+				try {
+					effectiveMaxMemoryMiB = config.getEffectiveMaxMemoryMiB();
+				} catch {
+					effectiveMaxMemoryMiB = undefined;
+				}
 				const adoptable = canAdoptReloadHandoff(handoff, {
 					reason: event.reason,
 					cwd: targetCwd,
 					envDir,
 					outputDir,
 					defaultTimeout: config.getEffectiveDefaultTimeout(),
-					maxMemoryMiB: config.getEffectiveMaxMemoryMiB(),
+					maxMemoryMiB: effectiveMaxMemoryMiB,
 				});
 				if (adoptable) {
 					runtime = handoff.runtime;

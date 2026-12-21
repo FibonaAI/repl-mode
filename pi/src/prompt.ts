@@ -1,3 +1,6 @@
+import { DEFAULT_MAX_VIEW_CHARS } from "./output-format.mjs";
+import { DEFAULT_MAX_MEMORY_MIB } from "./repl-memory.ts";
+
 export const CODEMODE_TOOL_NAME = "codemode";
 export const REPL_RESET_MESSAGE_TYPE = "pi-repl-mode-reset";
 
@@ -6,21 +9,31 @@ export type ReplMode = "on" | "only" | "pure";
 export interface ReplPromptGuidelinesOptions {
 	/** Include `$REPL_ENV` package-install guidance when enabled. */
 	allowPackageInstall?: boolean;
+	/** Effective REPL RSS limit in MiB (default 512). */
+	maxMemoryMiB?: number;
 }
 
-export interface CodemodeDescriptionOptions {
+export interface ReplToolIntroOptions {
+	/** Effective max output view length in characters before truncation (default 50000). */
+	maxViewChars?: number;
+}
+
+export interface CodemodeDescriptionOptions extends ReplToolIntroOptions {
 	/** Whether any callable tools (built-in, MCP, or extension) are exposed via `tools.*`. */
 	hasCallableTools?: boolean;
 }
 
-export const REPL_TOOL_INTRO_BASE: readonly string[] = [
-	"Execute standard JavaScript in a persistent Node.js REPL (isolated child process).",
-	"- Runtime: standard Node.js APIs, top-level `await`, `await import(...)`, and `require(...)` work; top-level `return` does not; the REPL's own Node.js runtime (`process.execPath`) is isolated from the workspace, while subprocesses use the workspace environment.",
-	"- State: all cells share one top-level scope. Variables, functions, and imports persist until reset. You are notified on reset; a timeout interrupts the current cell and preserves state when possible.",
-	"- Bindings: use `var` for reusable top-level variables, including module imports, and `function` for helpers. Repeating a top-level `const` or `let` declaration throws `SyntaxError`. A later `var` cannot replace that binding.",
-	"- Output: only explicit output (`console.log`, stdout/stderr, `image(input)`) enters context.",
-	'- Images: `image(input)` attaches an image (file path, `Buffer`/`Uint8Array`, `data:` URL, or `{ type: "image", data, mimeType }`) to the output.',
-];
+export function buildReplToolIntro(options: ReplToolIntroOptions = {}): string[] {
+	const maxViewChars = options.maxViewChars ?? DEFAULT_MAX_VIEW_CHARS;
+	return [
+		"Execute standard JavaScript in a persistent Node.js REPL (isolated child process).",
+		"- Runtime: standard Node.js APIs, top-level `await`, `await import(...)`, and `require(...)` work; top-level `return` does not; the REPL's own Node.js runtime (`process.execPath`) is isolated from the workspace, while subprocesses use the workspace environment.",
+		"- State: all cells share one top-level scope. Variables, functions, and imports persist until reset. You are notified on reset; a timeout interrupts the current cell and preserves state when possible.",
+		"- Bindings: use `var` for reusable top-level variables, including module imports, and `function` for helpers. Repeating a top-level `const` or `let` declaration throws `SyntaxError`. A later `var` cannot replace that binding.",
+		`- Output: only explicit output (\`console.log\`, stdout/stderr, \`image(input)\`) enters context. Output over ${maxViewChars} characters is truncated.`,
+		'- Images: `image(input)` attaches an image (file path, `Buffer`/`Uint8Array`, `data:` URL, or `{ type: "image", data, mimeType }`) to the output.',
+	];
+}
 
 const TOOL_BRIDGE_LINES: readonly string[] = [
 	"- Tools: `await tools.<name>({ ...args })` resolves to a string (or an object when declared with `outputSchema`, including error objects—check its fields) and rejects on failure; calls still running when the cell ends are cancelled.",
@@ -30,22 +43,20 @@ const TOOL_BRIDGE_LINES: readonly string[] = [
 export const REPL_PROMPT_SNIPPET =
 	"Execute JavaScript in a persistent Node.js REPL with persistent state, reusable helpers, and direct Node.js APIs";
 
-export const REPL_GUIDELINES_BASE: readonly string[] = [
-	"In `codemode`, work directly in code to solve tasks, build utilities, or compose available tools.",
-	"Work efficiently: handle computation, data processing, multi-step orchestration, and independent async work (`Promise.all` / `Promise.allSettled`) in one cell to avoid unnecessary round trips.",
-	"Use persistent storage effectively: reuse data and functions across turns (in the REPL or in files as appropriate), offload large results to variables or files, and bring only the information you need into context.",
-	"The REPL has a memory limit and is killed and reset if exceeded; manage variables and memory carefully to avoid unbounded growth.",
-	"Subprocesses have no default timeout: set `timeout` or manage termination yourself (a blocking subprocess resets the REPL on cell timeout; async ones keep running).",
-	"Context compaction only summarizes conversation history; the persistent Node.js REPL stays alive. Store key working state, notes, or parsed data in top-level variables so you can inspect them after compaction to restore context and continue.",
-];
-
 const PACKAGE_INSTALL_GUIDELINE =
 	'You can install packages for the REPL with `npm --prefix "$REPL_ENV" install ...` without modifying workspace dependencies; bare imports resolve from `"$REPL_ENV"` first.';
 
 export function buildReplPromptGuidelines(options: ReplPromptGuidelinesOptions = {}): string[] {
-	return options.allowPackageInstall
-		? [...REPL_GUIDELINES_BASE, PACKAGE_INSTALL_GUIDELINE]
-		: [...REPL_GUIDELINES_BASE];
+	const maxMemoryMiB = options.maxMemoryMiB ?? DEFAULT_MAX_MEMORY_MIB;
+	const base = [
+		"In `codemode`, work directly in code to solve tasks, build utilities, or compose available tools.",
+		"Work efficiently: handle computation, data processing, multi-step orchestration, and independent async work (`Promise.all` / `Promise.allSettled`) in one cell to avoid unnecessary round trips.",
+		"Use persistent storage effectively: reuse data and functions across turns (in the REPL or in files as appropriate), offload large results to variables or files, and bring only the information you need into context.",
+		`The REPL has a memory limit (${maxMemoryMiB} MiB) and is killed and reset if exceeded; manage variables and memory carefully to avoid unbounded growth.`,
+		"Subprocesses have no default timeout: set `timeout` or manage termination yourself (a blocking subprocess resets the REPL on cell timeout; async ones keep running).",
+		"Context compaction only summarizes conversation history; the persistent Node.js REPL stays alive. Store key working state, notes, or parsed data in top-level variables so you can inspect them after compaction to restore context and continue.",
+	];
+	return options.allowPackageInstall ? [...base, PACKAGE_INSTALL_GUIDELINE] : base;
 }
 
 export function buildCodemodeDescription(
@@ -53,9 +64,8 @@ export function buildCodemodeDescription(
 	options: CodemodeDescriptionOptions = {},
 ): string {
 	const includeToolBridge = options.hasCallableTools ?? true;
-	const intro = includeToolBridge
-		? [...REPL_TOOL_INTRO_BASE, ...TOOL_BRIDGE_LINES].join("\n")
-		: REPL_TOOL_INTRO_BASE.join("\n");
+	const base = buildReplToolIntro({ maxViewChars: options.maxViewChars });
+	const intro = includeToolBridge ? [...base, ...TOOL_BRIDGE_LINES].join("\n") : base.join("\n");
 	return nestedCatalogSection ? `${intro}\n\n${nestedCatalogSection}` : intro;
 }
 

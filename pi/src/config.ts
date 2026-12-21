@@ -7,9 +7,9 @@ import {
 	type PendingNamespace,
 } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_CODEMODE_INLINE_BUDGET } from "./loadout.ts";
-import { DEFAULT_CELL_TIMEOUT_SECONDS } from "./node-repl.ts";
+import { DEFAULT_CELL_TIMEOUT_SECONDS, DEFAULT_MAX_VIEW_CHARS, resolveMaxViewChars } from "./node-repl.ts";
 import type { ReplMode } from "./prompt.ts";
-import { resolveMaxMemoryMiB } from "./repl-memory.ts";
+import { DEFAULT_MAX_MEMORY_MIB, resolveMaxMemoryMiB } from "./repl-memory.ts";
 
 export const REPL_DATA_DIR_NAME = "pi-repl-mode";
 export const REPL_TOOL_PROTOCOL_FLAG = "repl-tool-protocol";
@@ -36,6 +36,8 @@ export interface ReplModeExtensionOptions {
 	defaultTimeout?: number;
 	/** Resident memory budget for the Node.js REPL child process (MiB). */
 	maxMemoryMiB?: number;
+	/** Maximum characters of cell output returned inline before truncating and saving full output to a file (default 50000). */
+	maxViewChars?: number;
 	/**
 	 * Enable persistent `$REPL_ENV` initialization, `$REPL_ENV`-first module resolution,
 	 * and package-install guidance in the prompt (default `false`).
@@ -54,6 +56,7 @@ export interface ReplModeSettings {
 	inlineBudget?: unknown;
 	defaultTimeout?: unknown;
 	maxMemoryMiB?: unknown;
+	maxViewChars?: unknown;
 	allowPackageInstall?: unknown;
 	envDir?: unknown;
 	outputDir?: unknown;
@@ -197,6 +200,26 @@ export function createReplConfig(pi: ExtensionAPI, options: ReplModeExtensionOpt
 		return resolveMaxMemoryMiB(options.maxMemoryMiB ?? getReplModeSettings()?.maxMemoryMiB);
 	}
 
+	function getSafeMaxMemoryMiB(): number {
+		try {
+			return getEffectiveMaxMemoryMiB();
+		} catch {
+			return DEFAULT_MAX_MEMORY_MIB;
+		}
+	}
+
+	function getEffectiveMaxViewChars(): number {
+		return resolveMaxViewChars(options.maxViewChars ?? getReplModeSettings()?.maxViewChars);
+	}
+
+	function getSafeMaxViewChars(): number {
+		try {
+			return getEffectiveMaxViewChars();
+		} catch {
+			return DEFAULT_MAX_VIEW_CHARS;
+		}
+	}
+
 	function getEffectiveDefaultTimeout(): number {
 		if (typeof options.defaultTimeout === "number" && Number.isFinite(options.defaultTimeout) && options.defaultTimeout > 0) {
 			return options.defaultTimeout;
@@ -241,6 +264,9 @@ export function createReplConfig(pi: ExtensionAPI, options: ReplModeExtensionOpt
 		getEffectiveMode,
 		getEffectiveInlineBudget,
 		getEffectiveMaxMemoryMiB,
+		getSafeMaxMemoryMiB,
+		getEffectiveMaxViewChars,
+		getSafeMaxViewChars,
 		getEffectiveDefaultTimeout,
 		warnInvalidModeFlag,
 		hasPendingNamespacesApi,

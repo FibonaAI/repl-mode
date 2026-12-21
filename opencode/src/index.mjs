@@ -9,6 +9,7 @@ import {
   BunReplRuntime,
   DEFAULT_CELL_TIMEOUT_SECONDS,
   ensureReplEnvDir,
+  resolveMaxViewChars,
 } from "./bun-repl.mjs";
 import {
   buildCodemodeDescription,
@@ -57,6 +58,7 @@ export function normalizeOptions(defaults = {}, runtimeOptions = {}) {
   const mode = readChoice(merged.mode, MODES, "pure", "mode");
   const toolProtocol = readChoice(merged.toolProtocol, TOOL_PROTOCOLS, "json", "toolProtocol");
   const maxMemoryMiB = resolveMaxMemoryMiB(merged.maxMemoryMiB);
+  const maxViewChars = resolveMaxViewChars(merged.maxViewChars);
   const allowPackageInstall = Boolean(merged.allowPackageInstall);
   const parsedTimeout = Number(merged.defaultTimeout);
   const defaultTimeout =
@@ -91,6 +93,7 @@ export function normalizeOptions(defaults = {}, runtimeOptions = {}) {
     mode,
     toolProtocol,
     maxMemoryMiB,
+    maxViewChars,
     allowPackageInstall,
     defaultTimeout,
     inlineBudget,
@@ -309,6 +312,7 @@ export function createReplModePlugin(defaultOptions = {}) {
             cellsFile: opts.cellsFile,
             defaultTimeout: opts.defaultTimeout,
             maxMemoryMiB: opts.maxMemoryMiB,
+            maxViewChars: opts.maxViewChars,
             onUnexpectedExit(reason) {
               state.pendingResetReason = reason;
             },
@@ -358,6 +362,7 @@ export function createReplModePlugin(defaultOptions = {}) {
           name: CODEMODE_TOOL_NAME,
           description: buildCodemodeDescription("", {
             hasCallableTools: catalog.entries.length > 0,
+            maxViewChars: opts.maxViewChars,
           }),
           input: {
             type: "object",
@@ -444,6 +449,7 @@ export function createReplModePlugin(defaultOptions = {}) {
               const result = await runtime.execute(args?.code ?? "", {
                 id: toolCtx?.id,
                 timeout: args?.timeout,
+                maxViewChars: opts.maxViewChars,
                 signal: cellController.signal,
                 toolBridge: bridge,
                 calls,
@@ -512,6 +518,7 @@ export function createReplModePlugin(defaultOptions = {}) {
             type: "text",
             text: buildReplSystemPrompt({
               allowPackageInstall: opts.allowPackageInstall,
+              maxMemoryMiB: opts.maxMemoryMiB,
             }),
           });
         }

@@ -12,9 +12,17 @@ import {
 	type FinalizeImageOptions,
 	finalizeCapturedImages,
 } from "./images.ts";
+import {
+	collapseCarriageReturns,
+	DEFAULT_MAX_VIEW_CHARS,
+	formatOmittedRange,
+	formatTimeoutSeconds,
+	splitOutputErrorBudgets,
+	truncateMiddle,
+} from "./output-format.mjs";
 
+export { DEFAULT_MAX_VIEW_CHARS };
 export const DEFAULT_CELL_TIMEOUT_SECONDS = 300;
-export const DEFAULT_MAX_VIEW_CHARS = 50_000;
 const MAX_TIMER_MS = 2_147_483_647;
 const MAX_STDERR_TAIL_BYTES = 4096;
 const INTERRUPT_IPC_GRACE_MS = 150;
@@ -154,11 +162,62 @@ function registerExitCleanup(): void {
 	});
 }
 
-function sliceHeadSafe(text: string, maxUnits: number): string {
-	const end = Math.max(0, maxUnits);
-	return /[\uD800-\uDBFF]/.test(text.charAt(end - 1)) && /[\uDC00-\uDFFF]/.test(text.charAt(end))
-		? text.slice(0, end - 1)
-		: text.slice(0, end);
+export function resolveMaxViewChars(value: unknown): number {
+	if (value === undefined || value === null) return DEFAULT_MAX_VIEW_CHARS;
+	if (typeof value !== "number" || !Number.isInteger(value) || value <= 0) {
+		throw new TypeError("replMode.maxViewChars must be a positive integer");
+	}
+	return value;
+}
+
+function formatCellTextView(
+	rawOutput: string,
+	rawError: string,
+	outputDir: string,
+	maxViewChars: number,
+): { outputText: string; errorText: string; truncated: boolean; fullOutputPath: string | undefined } {
+	const viewOutput = collapseCarriageReturns(rawOutput);
+	const viewError = collapseCarriageReturns(rawError);
+	const { outputBudget, errorBudget, needsTruncation } = splitOutputErrorBudgets(
+		viewOutput.length,
+		viewError.length,
+		maxViewChars,
+	);
+	if (!needsTruncation) {
+		return { outputText: viewOutput, errorText: viewError, truncated: false, fullOutputPath: undefined };
+	}
+
+	const rawToSpill = rawOutput && rawError ? `${rawOutput}\n${rawError}` : (rawOutput || rawError);
+	let fullOutputPath: string | undefined;
+	let spillSuffix = "";
+	try {
+		mkdirSync(outputDir, { recursive: true });
+		const spillPath = join(outputDir, `pi-repl-${randomUUID()}.txt`);
+		writeFileSync(spillPath, rawToSpill, { mode: 0o600, flag: "wx" });
+		fullOutputPath = spillPath;
+		spillSuffix = `. Full output saved to: ${spillPath}`;
+	} catch (saveErr) {
+		spillSuffix = `. Could not save full output: ${formatReplError(saveErr)}`;
+	}
+
+	const outputText =
+		viewOutput.length > outputBudget
+			? truncateMiddle(
+					viewOutput,
+					outputBudget,
+					(info) => `[Output truncated: ${formatOmittedRange(info)}${spillSuffix}]`,
+				).text
+			: viewOutput;
+	const errorText =
+		viewError.length > errorBudget
+			? truncateMiddle(
+					viewError,
+					errorBudget,
+					(info) => `[Error truncated: ${formatOmittedRange(info)}${spillSuffix}]`,
+				).text
+			: viewError;
+
+	return { outputText, errorText, truncated: true, fullOutputPath };
 }
 
 function resolveTimeoutMs(value: number | null | undefined, fallbackSeconds: number | null): number | null {
@@ -252,7 +311,7 @@ function combineCapturedText(items: readonly CapturedOutputItem[]): string {
 	}
 	if (!hasText) return "";
 	const text = parts.join("");
-	return text.endsWith("\n") ? text.slice(0, -1) : text;
+	return text.endsWith("\r\n") ? text.slice(0, -2) : text.endsWith("\n") ? text.slice(0, -1) : text;
 }
 
 /**
@@ -293,7 +352,7 @@ export class NodeReplRuntime {
 		}
 		this.defaultTimeout =
 			options.defaultTimeout === undefined ? DEFAULT_CELL_TIMEOUT_SECONDS : options.defaultTimeout;
-		this.maxViewChars = options.maxViewChars ?? DEFAULT_MAX_VIEW_CHARS;
+		this.maxViewChars = resolveMaxViewChars(options.maxViewChars);
 		this._onUnexpectedExit = options.onUnexpectedExit;
 		registerExitCleanup();
 	}
@@ -544,7 +603,7 @@ export class NodeReplRuntime {
 		}
 
 		const timeoutMs = resolveTimeoutMs(options.timeoutMs, this.defaultTimeout);
-		const maxViewChars = options.maxViewChars ?? this.maxViewChars;
+		const maxViewChars = options.maxViewChars === undefined ? this.maxViewChars : resolveMaxViewChars(options.maxViewChars);
 		const { signal, toolBridge, imageOptions } = options;
 		const calls = options.calls ?? toolBridge?.getCalls() ?? [];
 
@@ -612,13 +671,10 @@ export class NodeReplRuntime {
 								? `[REPL state reset: ${replResetReason}. Previous in-memory variables, functions, and imports were cleared; a fresh Node.js REPL process will start on the next call.]`
 								: "";
 							const resultError = ok ? undefined : (error ?? "Unknown error");
-							if (resultError !== undefined) {
-								const callNote =
-									callsSnapshot.length > 0
-										? `\n\nTool calls made before the failure: ${callsSnapshot.map((c) => `${c.name} (${c.status})`).join(", ")}`
-										: "";
-								ordered.push({ type: "line", text: `${resultError}${callNote}${resetNote ? `\n\n${resetNote}` : ""}` });
-							}
+							const callNote =
+								resultError !== undefined && callsSnapshot.length > 0
+									? `Tool calls made before the failure: ${callsSnapshot.map((c) => `${c.name} (${c.status})`).join(", ")}`
+									: "";
 
 							const allImages = ordered
 								.filter((item): item is { type: "image"; captured: CapturedImage } => item.type === "image")
@@ -628,33 +684,27 @@ export class NodeReplRuntime {
 								...(imageOptions ?? {}),
 							});
 
-							const combinedText = combineCapturedText(ordered);
-							let truncated = false;
-							let fullOutputPath: string | undefined;
-							let contentBlocks: Array<TextContent | ImageContent>;
+							const {
+								outputText: capturedText,
+								errorText,
+								truncated,
+								fullOutputPath,
+							} = formatCellTextView(combineCapturedText(ordered), resultError ?? "", this.outputDir, maxViewChars);
 
-							if (combinedText.length > maxViewChars) {
-								truncated = true;
-								let notice = "[Output truncated.]";
-								try {
-									mkdirSync(this.outputDir, { recursive: true });
-									const spillPath = join(this.outputDir, `pi-repl-${randomUUID()}.txt`);
-									writeFileSync(spillPath, combinedText, { mode: 0o600, flag: "wx" });
-									fullOutputPath = spillPath;
-									notice = `[Output truncated. Full output saved to: ${spillPath}]`;
-								} catch (saveErr) {
-									notice = `[Output truncated. Could not save full output: ${formatReplError(saveErr)}]`;
-								}
-								contentBlocks = [
-									{ type: "text", text: `${sliceHeadSafe(combinedText, maxViewChars)}\n${notice}${resetNote ? `\n${resetNote}` : ""}` },
-									...finalizedImages.contentBlocks,
-								];
-							} else {
-								contentBlocks = [
-									...(combinedText ? [{ type: "text" as const, text: combinedText }] : []),
-									...finalizedImages.contentBlocks,
-								];
+							const textSections: string[] = [];
+							if (capturedText) textSections.push(capturedText);
+							if (errorText || callNote) {
+								const tailParts = [errorText, callNote, resetNote].filter(Boolean);
+								textSections.push(tailParts.join("\n\n"));
+							} else if (resetNote) {
+								textSections.push(resetNote);
 							}
+
+							const finalText = textSections.join("\n");
+							const contentBlocks: Array<TextContent | ImageContent> = [
+								...(finalText ? [{ type: "text" as const, text: finalText }] : []),
+								...finalizedImages.contentBlocks,
+							];
 
 							const joined = joinAdjacentText(contentBlocks);
 							if (joined.length === 0) joined.push({ type: "text", text: "(no output)" });
@@ -773,11 +823,12 @@ export class NodeReplRuntime {
 			if (timeoutMs !== null) {
 				timeoutTimer = setTimeout(() => {
 					active.timedOut = true;
-					const baseErr = `Node REPL execution timed out after ${timeoutMs} ms`;
+					const timeoutLabel = formatTimeoutSeconds(timeoutMs / 1000);
+					const baseErr = `Node REPL execution timed out after ${timeoutLabel}`;
 					startInterrupt(
 						`${baseErr}; partial effects may remain, and existing REPL state was preserved.`,
 						baseErr,
-						`timed out after ${timeoutMs} ms (REPL did not respond to interrupt)`,
+						`timed out after ${timeoutLabel} (REPL did not respond to interrupt)`,
 					);
 				}, timeoutMs);
 				timeoutTimer.unref?.();

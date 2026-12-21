@@ -42,6 +42,7 @@ opencode plugin add opencode-repl-mode
 | `toolProtocol` | `"json"` | `codemode` 调用格式：`json` 或 `freeform`。 |
 | `inlineBudget` | `0` | `# Code Mode` 中额外内联未固定 codemode 工具的估算 token 预算（隐藏直出工具与固定工具始终完整内联，其余工具通过 `search(...)` 按需查找）。 |
 | `defaultTimeout` | `300` | 每个 cell 的超时秒数。 |
+| `maxViewChars` | `50000` | 单次内联输出的最大字符数，超出时截断并保存完整输出。 |
 | `maxMemoryMiB` | `512` | REPL 内存上限（MiB），超过后重置 REPL。 |
 | `allowPackageInstall` | `false` | 是否允许在 `$REPL_ENV` 里安装包。 |
 | `envDir` | `~/.local/share/opencode/opencode-repl-mode/env` | REPL 包的安装目录。 |
