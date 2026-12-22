@@ -13,6 +13,7 @@ import {
 import { buildFreeformInputDescription } from "../src/freeform.ts";
 import {
 	createReplCodemodeSection,
+	getReplDirectCallError,
 	getScriptReach,
 	prepareReplLoadout,
 } from "../src/loadout.ts";
@@ -193,3 +194,54 @@ test("prepareReplLoadout falls back to embedding catalog in codemode.description
 	assert.match(pureChanges.descriptions.codemode ?? "", /### `custom_note`/);
 	assert.match(pureChanges.descriptions.codemode ?? "", /- vault: Secrets vault/);
 });
+
+test(
+	"getReplDirectCallError matches Pi 1.11 codemode directCallError and respects pure-mode exclusions",
+	{ skip: !piNodeModules && "Pi install not found; set PI_NODE_MODULES" },
+	async () => {
+		const upstreamToolPath = join(
+			piNodeModules,
+			"@earendil-works/pi-coding-agent/dist/extensions/codemode/tool.js",
+		);
+		const upstreamDirectCallError = existsSync(upstreamToolPath)
+			? (await import(pathToFileURL(upstreamToolPath).href)).createCodemodeToolDefinition().directCallError
+			: undefined;
+
+		const readTool = { name: "read" };
+		const bashTool = { name: "bash" };
+		const cmHelper = { name: "helper_tool" };
+		const deferredMcp = { name: "mcp__vault-prod__get-item" };
+		const codemodeTool = { name: "codemode" };
+		const loadout = {
+			declared: [readTool, codemodeTool],
+			callable: [readTool, bashTool, cmHelper, deferredMcp, codemodeTool],
+		};
+
+		const cases = ["helper_tool", "mcp__vault-prod__get-item", "read", "bash", "codemode", "unknown_tool"];
+		if (upstreamDirectCallError) {
+			for (const mode of ["on", "only"]) {
+				for (const name of cases) {
+					assert.equal(
+						getReplDirectCallError(name, loadout, mode),
+						upstreamDirectCallError(name, loadout),
+						`getReplDirectCallError(${name}, ${mode}) drifted from Pi`,
+					);
+				}
+			}
+		}
+
+		assert.equal(
+			getReplDirectCallError("helper_tool", loadout, "pure"),
+			"Tool helper_tool is not available as a direct tool call: call it from a codemode script, as `await tools.helper_tool(args)`",
+		);
+		assert.equal(
+			getReplDirectCallError("mcp__vault-prod__get-item", loadout, "pure"),
+			"Tool mcp__vault-prod__get-item is not available as a direct tool call: call it from a codemode script, as `await tools.mcp__vault_prod__get_item(args)`",
+		);
+		// Active declared tools, pure-excluded built-ins, codemode itself, and unknown tools return undefined
+		assert.equal(getReplDirectCallError("read", loadout, "pure"), undefined);
+		assert.equal(getReplDirectCallError("bash", loadout, "pure"), undefined);
+		assert.equal(getReplDirectCallError("codemode", loadout, "pure"), undefined);
+		assert.equal(getReplDirectCallError("unknown_tool", loadout, "pure"), undefined);
+	},
+);

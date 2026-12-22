@@ -1,7 +1,7 @@
 # Vendored `@earendil-works/pi-codemode` subset
 
 Read-only copy of the zero-dependency discovery and declaration modules from
-[`@earendil-works/pi-codemode`](https://www.npmjs.com/package/@earendil-works/pi-codemode) (`v1.10.0`, MIT License, Earendil Works).
+[`@earendil-works/pi-codemode`](https://www.npmjs.com/package/@earendil-works/pi-codemode) (`v1.11.0`, MIT License, Earendil Works).
 
 Pi's extension loader does not alias `@earendil-works/pi-codemode`, and adding it as an npm
 dependency would pull in `quickjs-wasi` (unused here) and break zero-dependency `pi -e .` loading.

@@ -237,3 +237,24 @@ export function prepareReplLoadout(loadout: ToolLoadout, options: PrepareReplLoa
 				: [],
 	};
 }
+
+/**
+ * Native Pi 1.11+ `ToolDefinition.directCallError` implementation for `pi-repl-mode`:
+ * when the model directly calls a tool only reachable from REPL scripts (e.g. a `codemode`
+ * tool or an unloaded `deferred` / MCP tool), guide it to `await tools.<id>(args)` in
+ * `codemode` instead of returning a generic "Tool X not found".
+ *
+ * Leaves active `declared` tools alone (e.g. a tool activated mid-turn by `tool_search` in a
+ * sequential batch) and excludes tools filtered out of REPL scripts by `isExposedReplTool`
+ * (such as built-in file/shell tools in `mode: "pure"`).
+ */
+export function getReplDirectCallError(
+	name: string,
+	loadout: ToolLoadout,
+	mode: ReplMode,
+): string | undefined {
+	if (loadout.declared.some((tool) => tool.name === name)) return undefined;
+	if (!isExposedReplTool(name, mode)) return undefined;
+	if (!loadout.callable.some((tool) => tool.name === name)) return undefined;
+	return `Tool ${name} is not available as a direct tool call: call it from a ${CODEMODE_TOOL_NAME} script, as \`await tools.${toCodemodeIdentifier(name)}(args)\``;
+}

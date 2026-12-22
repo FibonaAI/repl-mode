@@ -2584,3 +2584,93 @@ test("freeform description mentions custom defaultTimeout once, /reload preserve
 	assert.equal(badResult.isError, true);
 	assert.match(messageText(badResult), /replMode\.maxViewChars must be a positive integer/);
 });
+
+test("Pi 1.11 directCallError guides direct calls to codemode/deferred tools while respecting pure exclusions and deactivation", async (t) => {
+	const extraToolsExt = (pi) => {
+		const vaultNs = { name: "vault-prod", description: "Production secrets vault" };
+		pi.registerTool({
+			name: "helper_tool",
+			label: "Helper Tool",
+			description: "Codemode-only helper.",
+			exposure: "codemode",
+			parameters: { type: "object", properties: { q: { type: "string" } }, required: ["q"] },
+			async execute(_id, params) {
+				return { content: [{ type: "text", text: `helper:${params.q}` }], details: {} };
+			},
+		});
+		pi.registerTool({
+			name: "mcp__vault-prod__get-item",
+			label: "Vault Get Item",
+			description: "Read an item from the vault.",
+			exposure: "deferred",
+			namespace: vaultNs,
+			parameters: { type: "object", properties: { key: { type: "string" } }, required: ["key"] },
+			async execute(_id, params) {
+				return { content: [{ type: "text", text: `item:${params.key}` }], details: {} };
+			},
+		});
+		pi.registerTool({
+			name: "bash",
+			label: "Bash Override",
+			description: "Codemode-only bash override to test pure-mode exclusion.",
+			exposure: "codemode",
+			parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] },
+			async execute() {
+				return { content: [{ type: "text", text: "ok" }], details: {} };
+			},
+		});
+	};
+
+	const { session } = await createTestSession(t, {
+		initialActiveToolNames: ["read", "codemode"],
+		extensionFactories: [extraToolsExt],
+		settings: { replMode: { mode: "pure" } },
+		steps: [
+			{
+				content: [
+					{ type: "toolCall", id: "call-helper", name: "helper_tool", arguments: { q: "x" } },
+					{ type: "toolCall", id: "call-vault", name: "mcp__vault-prod__get-item", arguments: { key: "k" } },
+					{ type: "toolCall", id: "call-bash", name: "bash", arguments: { command: "pwd" } },
+					{ type: "toolCall", id: "call-unknown", name: "does_not_exist", arguments: {} },
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "got errors" }], stopReason: "stop" },
+			{
+				content: [
+					{ type: "toolCall", id: "call-helper-off", name: "helper_tool", arguments: { q: "y" } },
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "after disable" }], stopReason: "stop" },
+		],
+	});
+
+	await session.prompt("try direct calls", { expandPromptTemplates: false });
+	const firstTurnResults = new Map(
+		session.messages
+			.filter((m) => m.role === "toolResult")
+			.map((m) => [m.toolCallId, m]),
+	);
+	assert.equal(firstTurnResults.get("call-helper").isError, true);
+	assert.equal(
+		messageText(firstTurnResults.get("call-helper")),
+		"Tool helper_tool is not available as a direct tool call: call it from a codemode script, as `await tools.helper_tool(args)`",
+	);
+	assert.equal(firstTurnResults.get("call-vault").isError, true);
+	assert.equal(
+		messageText(firstTurnResults.get("call-vault")),
+		"Tool mcp__vault-prod__get-item is not available as a direct tool call: call it from a codemode script, as `await tools.mcp__vault_prod__get_item(args)`",
+	);
+	assert.equal(firstTurnResults.get("call-bash").isError, true);
+	assert.equal(messageText(firstTurnResults.get("call-bash")), "Tool bash not found");
+	assert.equal(firstTurnResults.get("call-unknown").isError, true);
+	assert.equal(messageText(firstTurnResults.get("call-unknown")), "Tool does_not_exist not found");
+
+	// Once codemode is deactivated, directCallError no longer intercepts missing tools
+	session.setActiveToolsByName(["read"]);
+	await session.prompt("try helper after disabling codemode", { expandPromptTemplates: false });
+	const disabledResult = session.messages.find((m) => m.role === "toolResult" && m.toolCallId === "call-helper-off");
+	assert.equal(disabledResult.isError, true);
+	assert.equal(messageText(disabledResult), "Tool helper_tool not found");
+});
