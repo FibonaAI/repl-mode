@@ -1,14 +1,20 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.0] - 2026-12-22
 
 ### Added
 
-- Pi’s `models.*` API in all REPL modes: model discovery, classification, and image generation through the session registry, with per-cell cancellation, a shared four-call concurrency limit, and usage accounting.
+- Pi’s `models.*` API across all REPL modes (`on`, `only`, `pure`): `models.getModelsOfType()`, `models.getAvailableOfType()`, `models.getModelOfType()`, `models.classify()`, and `models.generateImages()` through the host session registry, with host-only credentials, a shared four-call concurrency limit, per-cell cancellation, immutable usage aggregation, cost rendering, and unshown-image reminders (#17).
+
+### Changed
+
+- Synced Pi’s `model-globals` (`createModelGlobals`, `combineUsage`, `formatCall`, `formatCost`) and `image-process` (`processImage`) via `pi/scripts/sync-pi-codemode.mjs`, verified by `pi/tests/loadout-parity.test.mjs` alongside `MODEL_METHODS` parity (#17).
+- Delegated `images.blockImages` filtering to Pi’s global `convertToLlmWithBlockImages` pipeline and removed unused `imageUnsupportedByModel` tool details (#17).
 
 ### Fixed
 
-- `image()` now saves and deduplicates the original bytes before preparing the inline preview with Pi’s image utilities. A failed preview omits the image block without discarding the saved original path.
+- `image()` now saves and deduplicates original image bytes before preparing inline previews with Pi’s image utilities; failed previews omit the image block without discarding the saved original path (#17).
+- Preserved `ok` status for nested tool calls that finish successfully after cell abort (#17).
 
 ## [0.3.0] - 2026-12-22
 
