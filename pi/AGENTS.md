@@ -11,17 +11,17 @@ Package-specific guidance for `pi/`. See root `AGENTS.md` for the shared cross-p
 - `src/index.ts` — Extension entry point (`createReplModeExtension`, default export). Wires `codemode` registration, runtime lifecycle, and hooks (`session_start`, `before_agent_start`, `session_compact`, `context_with_system`, `session_tree`, `session_shutdown`).
 - `src/config.ts` — CLI flag registration (`--repl-mode`, `--repl-tool-protocol`, `--repl-package-install`), independent `replMode` settings resolution, opt-in `$REPL_ENV` setup, and `getPendingNamespaces` access.
 - `src/session-state.ts` — `/reload` hot handoff (with runtime source fingerprinting), `/tree` branch-diff analysis, reset-notice eligibility, and compaction-alive notice injection.
-- `src/prompt.ts` — Mode-independent prompt copy (`buildReplToolIntro`, `REPL_PROMPT_SNIPPET`, `buildReplPromptGuidelines`, plus capability-only lines for `TOOL_BRIDGE_LINES` when `hasCallableTools` and `$REPL_ENV` when `allowPackageInstall`).
+- `src/prompt.ts` — Mode-independent prompt copy (`buildReplToolIntro`, `REPL_PROMPT_SNIPPET`, `buildReplPromptGuidelines`, Pi-only `buildModelReference`, plus capability-only lines for `TOOL_BRIDGE_LINES` when `hasCallableTools` and `$REPL_ENV` when `allowPackageInstall`).
 - `src/freeform.ts` — Optional `freeform` wire-protocol grammar and `// @options:` timeout parser.
-- `src/vendor/pi-codemode/` — Read-only vendored subset of `@earendil-works/pi-codemode` (`names`, `declarations`, `ranking`, `discovery`; zero external dependencies). Synced via `node pi/scripts/sync-pi-codemode.mjs` and verified byte-for-byte by `tests/loadout-parity.test.mjs`.
+- `src/vendor/pi-codemode/` — Read-only modules synced from the installed Pi release (`names`, `declarations`, `ranking`, `discovery` from `@earendil-works/pi-codemode`; `model-globals.ts` and `image-process.ts` from `@earendil-works/pi-coding-agent` published source maps). Synced via `node pi/scripts/sync-pi-codemode.mjs` and verified byte-for-byte by `tests/loadout-parity.test.mjs`.
 - `src/loadout.ts` — Single-source-of-truth mode filtering (`isExposedReplTool`), `<codemode>` section builder (`prepareReplCodemodeSection` / `createReplCodemodeSection`), `prepareReplLoadout`, Pi 1.11+ `directCallError` (`getReplDirectCallError`), `DEFAULT_CODEMODE_INLINE_BUDGET = 0`, reach fallback (`getScriptReach`), and `PURE_EXCLUDED_BUILTIN_TOOLS`.
 - `src/bridge.ts` — Runtime `tools.*` bridge, catalog cache, nested call recorder, pending namespace tracker, and `api()` / `searchTools()` / `describeTool()` / `describeNamespace()`.
 - `src/node-repl.ts` — Parent-side REPL process manager (`NodeReplRuntime`): child spawning, IPC framing, busy rejection, non-destructive timeout/abort escalation, output truncation/spilling, and crash recovery.
 - `src/node-repl-child.mjs` — Isolated child process running `node:repl`: top-level `await`, `$REPL_ENV`-first module resolution, `image()` / output capture, `Recoverable` error unwrapping, writable `crypto` rebinding, and `SIGINT`-based synchronous interruption.
-- `src/tools-proxy.mjs` — Child-side guarded `tools` / namespace / pending-namespace proxy and discovery globals (`ALL_TOOLS`, `api`, `searchTools`, `describeTool`, `describeNamespace`).
+- `src/tools-proxy.mjs` — Child-side guarded `models` / `tools` / namespace / pending-namespace proxy and discovery globals (`ALL_TOOLS`, `api`, `searchTools`, `describeTool`, `describeNamespace`).
 - `src/repl-memory.ts` — Child RSS limit config and external sampler.
 - `src/output-format.mjs` — Shared carriage-return progress-bar collapsing and 1/3-head + 2/3-tail line-boundary middle truncation used by both parent and child.
-- `src/images.ts` — Image capture validation, Pi native resize/PNG conversion integration, disk spilling, and multimodal result block formatting.
+- `src/images.ts` — Save and deduplicate original bytes first, then prepare inline previews via Pi’s synced `processImage` (omitting undecodable/oversized previews when `autoResize` is enabled, or unconvertible BMPs, without losing the saved original path).
 - `src/renderer.ts` — Pi TUI call/result renderers (`replRenderers`).
 - `scripts/sync-pi-codemode.mjs` — Syncs / checks (`--check`) `src/vendor/pi-codemode/` against an installed Pi release (not published to npm).
 - `scripts/smoke-live.mjs` — Opt-in automated live-API smoke runner driving the real `pi` CLI (`--mode json`) and stdio MCP fixture against a real LLM API (`npm --prefix pi run test:smoke`).
@@ -47,6 +47,7 @@ Package-specific guidance for `pi/`. See root `AGENTS.md` for the shared cross-p
 2. **Active by default**: Do not set `defaultActive: false` on `codemode`. Installing or passing `-e` should activate the extension out of the box without requiring `defaultTools: ["+codemode"]`.
 3. **Mode parity (`on` / `only` / `pure`)**:
    - `on` keeps direct tools declared and adds `codemode` alongside them; `only` hides active direct tool declarations and force-inlines them in `<codemode>` (matching Pi 1.10 `codemode: only`); `pure` (default) also removes Pi's built-in file/shell tools from the REPL.
+   - `models.*` is independent of `tools.*` and available even in `pure` without any callable tools.
    - `image()`, MCP tools, and non-builtin extension tools are preserved across all modes inside `codemode` (directly callable only in `on`, `codemode`-only in `only` and `pure`).
    - Route all mode/pure tool filtering through `isExposedReplTool()` in `src/loadout.ts` so declaration time, `<codemode>` rendering, and execution time stay consistent.
 4. **Prompt & vendor discipline**:

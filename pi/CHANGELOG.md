@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- Pi’s `models.*` API in all REPL modes: model discovery, classification, and image generation through the session registry, with per-cell cancellation, a shared four-call concurrency limit, and usage accounting.
+
+### Fixed
+
+- `image()` now saves and deduplicates the original bytes before preparing the inline preview with Pi’s image utilities. A failed preview omits the image block without discarding the saved original path.
+
 ## [0.3.0] - 2026-12-22
 
 ### Added

@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
+import type { ImageContent, TextContent, Usage } from "@earendil-works/pi-ai";
 import type { DiscoveryGlobal, ReplNestedCallRecord, ReplToolBridge } from "./bridge.ts";
 import {
 	type CapturedImage,
@@ -47,12 +47,12 @@ export interface NodeReplToolDetails {
 	replResetReason?: string;
 	imageCount?: number;
 	savedImages?: string[];
-	imageUnsupportedByModel?: string;
 }
 
 export interface NodeReplExecuteResult {
 	content: Array<TextContent | ImageContent>;
 	details: NodeReplToolDetails;
+	usage?: Usage;
 	isError?: boolean;
 }
 
@@ -101,7 +101,7 @@ type ChildMessage =
 			type: "host_call";
 			cellId: number;
 			callId: number;
-			kind: "tool" | "discover";
+			kind: "tool" | "discover" | "model";
 			name?: string;
 			global?: DiscoveryGlobal;
 			args?: unknown;
@@ -572,6 +572,10 @@ export class NodeReplRuntime {
 				const caller = bridge.getToolCaller(name);
 				if (!caller) throw new TypeError(`tools.${name} does not exist.`);
 				reply({ ok: true, value: await caller(message.args) });
+			} else if (kind === "model") {
+				if (!bridge.models) throw new Error("models requires an active Pi model registry.");
+				const args = Array.isArray(message.args) ? message.args : [];
+				reply({ ok: true, value: await bridge.models.call(message.name ?? "", args) });
 			} else if (kind === "discover") {
 				const global = message.global;
 				if (!global) throw new Error("Discovery global name is required.");
@@ -679,6 +683,13 @@ export class NodeReplRuntime {
 							const allImages = ordered
 								.filter((item): item is { type: "image"; captured: CapturedImage } => item.type === "image")
 								.map((item) => item.captured);
+							const generated = toolBridge?.models?.generatedImages ?? 0;
+							if (generated && !allImages.length) {
+								ordered.push({
+									type: "line",
+									text: `Note: models.generateImages() returned ${generated} image${generated === 1 ? "" : "s"} that the cell did not show. Show each image block of result.output with image(block).`,
+								});
+							}
 							const finalizedImages = await finalizeCapturedImages(allImages, {
 								outputDir: this.outputDir,
 								...(imageOptions ?? {}),
@@ -720,9 +731,6 @@ export class NodeReplRuntime {
 								...(replResetReason ? { replReset: true, replResetReason } : {}),
 								...(finalizedImages.imageCount > 0 ? { imageCount: finalizedImages.imageCount } : {}),
 								...(finalizedImages.savedImages.length > 0 ? { savedImages: finalizedImages.savedImages } : {}),
-								...(finalizedImages.imageUnsupportedByModel
-									? { imageUnsupportedByModel: finalizedImages.imageUnsupportedByModel }
-									: {}),
 							};
 							result = { content: joined, details, ...(ok ? {} : { isError: true }) };
 						} catch (failure) {
@@ -741,6 +749,7 @@ export class NodeReplRuntime {
 							};
 						} finally {
 							if (this._activeCell === active) this._activeCell = undefined;
+							if (toolBridge?.models?.usage) result.usage = toolBridge.models.usage;
 							resolveResult(result);
 						}
 					})();

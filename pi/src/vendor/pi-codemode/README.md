@@ -1,11 +1,15 @@
-# Vendored `@earendil-works/pi-codemode` subset
+# Vendored `@earendil-works/pi-codemode` & Pi helpers
 
-Read-only copy of the zero-dependency discovery and declaration modules from
-[`@earendil-works/pi-codemode`](https://www.npmjs.com/package/@earendil-works/pi-codemode) (`v1.11.0`, MIT License, Earendil Works).
+Read-only copies synced from the installed Pi release (`v1.11.0`, MIT License, Earendil Inc.):
 
-Pi's extension loader does not alias `@earendil-works/pi-codemode`, and adding it as an npm
-dependency would pull in `quickjs-wasi` (unused here) and break zero-dependency `pi -e .` loading.
-These four modules (`names`, `declarations`, `ranking`, `discovery`) have no external imports.
+- `names`, `declarations`, `ranking`, `discovery` — zero-dependency subset of
+  [`@earendil-works/pi-codemode`](https://www.npmjs.com/package/@earendil-works/pi-codemode).
+  Pi's extension loader does not alias `@earendil-works/pi-codemode`, and adding it as an npm
+  dependency would pull in `quickjs-wasi` (unused here) and break zero-dependency `pi -e .` loading.
+- `model-globals.ts` — Pi's `models.*` globals, `combineUsage`, and nested-call `formatCall`/`formatCost`
+  synced from `@earendil-works/pi-coding-agent` published source maps. No QuickJS runtime is copied.
+- `image-process.ts` — Pi's `processImage` pipeline synced from `@earendil-works/pi-coding-agent`
+  and wired to Pi's public `convertToPng`, `resizeImage`, and `formatDimensionNote` exports.
 
 **Do not edit these files by hand.** Re-sync after a Pi upgrade with:
 

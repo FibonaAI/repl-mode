@@ -12,6 +12,8 @@ The Pi extension for [REPL Mode](https://github.com/FibonaAI/repl-mode), replaci
   - `only`: Like Pi's `codemode: only`; hide direct tools and call them via `tools.*` inside `codemode`.
   - `pure` *(default)*: Like `only`, without Pi's built-in tools in the REPL; use Node.js APIs directly.
 - **Images, MCP & extension tools**: `image()`, MCP, and extension tools are always available inside `codemode` (directly callable only in `on`).
+- **Original images**: `image()` saves in-memory images in their original format. Only the preview sent to the model is converted or resized. File paths refer to the original file.
+- **Pi models**: `models.getAvailableOfType(type)` lists available models. `models.classify()` and `models.generateImages()` use the session’s credentials and report usage to Pi. Chat models are listed but cannot be called through `models.*`. See [Pi’s model API](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/codemode.md#models).
 - **Optional `$REPL_ENV`**: Disabled by default; lets the REPL install npm packages without modifying project dependencies.
 
 ## Install
@@ -52,6 +54,7 @@ Works out of the box (`mode: "pure"`). Optional settings live under `replMode` i
 | Extension tools | `direct` *(default)* | Direct + `codemode` | `codemode` only | `codemode` only |
 | Extension tools | `codemode` / `deferred` | `codemode` only¹ | `codemode` only | `codemode` only |
 | Extension tools | `model-only` | Direct only | Direct only | Direct only |
+| `models.*` *(REPL global)* | - | `codemode` only | `codemode` only | `codemode` only |
 | `image(input)` *(REPL global)* | - | `codemode` only | `codemode` only | `codemode` only |
 
 Inside `codemode`, Pi built-in, MCP, and extension tools are called via `tools.<name>(args)`, while `image(input)` is a REPL global.  

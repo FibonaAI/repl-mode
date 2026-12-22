@@ -151,6 +151,7 @@ export function createReplCodemodeSection(
 
 export interface PrepareReplLoadoutOptions {
 	mode: ReplMode;
+	modelReference?: string;
 	freeform?: boolean;
 	inlineBudget?: number;
 	defaultTimeout?: number;
@@ -213,7 +214,8 @@ export function prepareReplLoadout(loadout: ToolLoadout, options: PrepareReplLoa
 			) ?? "";
 	}
 
-	descriptions[CODEMODE_TOOL_NAME] = buildCodemodeDescription(fallbackSection, {
+	const reference = [options.modelReference, fallbackSection].filter(Boolean).join("\n\n");
+	descriptions[CODEMODE_TOOL_NAME] = buildCodemodeDescription(reference, {
 		hasCallableTools: exposedCallable.length > 0 || pending.length > 0,
 		maxViewChars: options.maxViewChars,
 	});

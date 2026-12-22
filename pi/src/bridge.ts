@@ -1,5 +1,12 @@
 import type { AgentTool, AgentToolCallOutcome } from "@earendil-works/pi-agent-core";
-import type { ExecuteToolOptions, PendingNamespace, ToolInfo, ToolNamespace } from "@earendil-works/pi-coding-agent";
+import type { Usage } from "@earendil-works/pi-ai";
+import type {
+	CodemodeToolDetails,
+	ExecuteToolOptions,
+	PendingNamespace,
+	ToolInfo,
+	ToolNamespace,
+} from "@earendil-works/pi-coding-agent";
 import { toCodemodeDeclaration } from "./loadout.ts";
 import { renderToolSample } from "./vendor/pi-codemode/declarations.js";
 import {
@@ -10,6 +17,7 @@ import {
 	type DiscoveryNamespace,
 	type DiscoveryTool,
 } from "./vendor/pi-codemode/discovery.js";
+import { bindModelGlobals, combineUsage, type CodemodeModelRuntime } from "./vendor/pi-codemode/model-globals.ts";
 import { findToolNamed, pendingNamespaceOf, toCodemodeIdentifier } from "./vendor/pi-codemode/names.js";
 
 export { toCodemodeIdentifier as toToolIdentifier, type DiscoveryGlobal };
@@ -21,14 +29,7 @@ const MISSING_TOOL_LIST = 10;
 
 let nextCatalogId = 1;
 
-export interface ReplNestedCallRecord {
-	id: string;
-	name: string;
-	args: string;
-	status: "running" | "ok" | "error" | "cancelled";
-	durationMs?: number;
-	error?: string;
-}
+export type ReplNestedCallRecord = CodemodeToolDetails["calls"][number];
 
 export interface ReplToolEntry {
 	readonly name: string;
@@ -37,6 +38,7 @@ export interface ReplToolEntry {
 
 export interface ReplToolBridge {
 	readonly catalogId: number;
+	readonly models?: ReturnType<typeof createReplModelBridge>;
 	readonly allTools: readonly ReplToolEntry[];
 	readonly toolIdentifiers: readonly string[];
 	readonly rawToolNames: readonly string[];
@@ -66,6 +68,9 @@ export interface ReplToolCatalogCache {
 
 export interface CreateReplToolBridgeOptions {
 	toolCallId: string;
+	modelRegistry?: CodemodeModelRuntime;
+	modelDocsPath?: string;
+	sessionId?: string;
 	callableTools: readonly AgentTool[];
 	toolMetadata: readonly ToolInfo[];
 	catalog?: ReplToolCatalog;
@@ -291,15 +296,19 @@ function createNestedCallRecorder(options: {
 		return { record, startedAt: performance.now() };
 	};
 
-	const fail = ({ record, startedAt }: NestedCallRow, error: unknown): void => {
+	const finish = (
+		{ record, startedAt }: NestedCallRow,
+		status: ReplNestedCallRecord["status"],
+		error?: string,
+	): void => {
 		record.durationMs = performance.now() - startedAt;
-		record.status = signal.aborted ? "cancelled" : "error";
-		record.error = truncateText(
-			error instanceof Error ? error.message : String(error),
-			ERROR_PREVIEW_CHARS,
-		);
+		record.status = status === "error" && signal.aborted ? "cancelled" : status;
+		if (error) record.error = truncateText(error, ERROR_PREVIEW_CHARS);
 		publish();
 	};
+
+	const fail = (row: NestedCallRow, error: unknown) =>
+		finish(row, "error", error instanceof Error ? error.message : String(error));
 
 	const run = async (row: NestedCallRow, tool: AgentTool, args: unknown): Promise<unknown> => {
 		row.record.name = tool.name;
@@ -309,17 +318,8 @@ function createNestedCallRecorder(options: {
 				parentToolCallId: toolCallId,
 			} as ExecuteToolOptions);
 			row.record.id = outcome.toolCall?.id ?? row.record.id;
-			row.record.durationMs = performance.now() - row.startedAt;
-			if (outcome.isError) {
-				row.record.status = signal.aborted ? "cancelled" : "error";
-				row.record.error = truncateText(
-					textOfOutcome(outcome) || `Tool "${tool.name}" failed`,
-					ERROR_PREVIEW_CHARS,
-				);
-			} else {
-				row.record.status = "ok";
-			}
-			publish();
+			if (outcome.isError) finish(row, "error", textOfOutcome(outcome) || `Tool "${tool.name}" failed`);
+			else finish(row, "ok");
 			return outcomeToScriptValue(tool, outcome);
 		} catch (error) {
 			fail(row, error);
@@ -335,7 +335,64 @@ function createNestedCallRecorder(options: {
 
 	const getCalls = (): ReplNestedCallRecord[] => calls.map((call) => ({ ...call }));
 
-	return { start, run, fail, cancelRunning, getCalls };
+	return { start, publish, run, fail, cancelRunning, getCalls };
+}
+
+/** Adapt Pi's vendored `models.*` globals to per-cell IPC without exposing the rest of the registry. */
+function createReplModelBridge(
+	registry: CodemodeModelRuntime,
+	{ toolCallId, sessionId, modelDocsPath }: CreateReplToolBridgeOptions,
+	signal: AbortSignal,
+	calls: ReplNestedCallRecord[],
+	publish: () => void,
+) {
+	let usage: Usage | undefined;
+	let generatedImages = 0;
+	const createModelGlobals = bindModelGlobals(modelDocsPath ?? "docs/codemode.md", truncateText);
+	const globals = createModelGlobals(
+		{
+			getModelsOfType: registry.getModelsOfType.bind(registry),
+			getAvailableOfType: registry.getAvailableOfType.bind(registry),
+			getModelOfType: registry.getModelOfType.bind(registry),
+			// A queued call may leave Pi's limiter after its REPL cell has ended.
+			classify(...args) {
+				signal.throwIfAborted();
+				return registry.classify(...args);
+			},
+			generateImages(...args) {
+				signal.throwIfAborted();
+				return registry.generateImages(...args);
+			},
+		},
+		toolCallId,
+		sessionId,
+		calls,
+		() => {
+			if (!signal.aborted) publish();
+		},
+		// Immutable aggregation preserves aborted usage without mutating already-delivered snapshots.
+		(next) => {
+			usage = usage ? combineUsage(usage, next) : next;
+		},
+		(count) => {
+			generatedImages += count;
+		},
+	);
+	const methods = new Map(globals.map(({ name, execute }) => [name, execute]));
+	return {
+		call(name: string, args: unknown[]) {
+			signal.throwIfAborted();
+			const method = methods.get(`models.${name}`);
+			if (!method) throw new TypeError(`models.${name} does not exist.`);
+			return method(args, { signal });
+		},
+		get usage() {
+			return usage;
+		},
+		get generatedImages() {
+			return generatedImages;
+		},
+	};
 }
 
 /** Track pending namespaces (connecting MCP servers), await them on demand, and resolve newly arrived tools. */
@@ -418,9 +475,10 @@ export function createReplToolBridge(options: CreateReplToolBridgeOptions): Repl
 	const getLiveCallable = (): readonly AgentTool[] => options.getCurrentCallableTools?.() ?? catalog.callableTools;
 	const getLiveMetadata = (): readonly ToolInfo[] => options.getCurrentToolMetadata?.() ?? toolMetadata;
 
+	const calls = options.calls ?? [];
 	const recorder = createNestedCallRecorder({
 		toolCallId,
-		calls: options.calls ?? [],
+		calls,
 		signal: combinedSignal,
 		executeTool,
 		onCallsUpdate,
@@ -487,6 +545,9 @@ export function createReplToolBridge(options: CreateReplToolBridgeOptions): Repl
 
 	return {
 		catalogId: catalog.id,
+		models: options.modelRegistry
+			? createReplModelBridge(options.modelRegistry, options, combinedSignal, calls, recorder.publish)
+			: undefined,
 		allTools,
 		toolIdentifiers,
 		rawToolNames,

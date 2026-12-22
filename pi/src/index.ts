@@ -1,8 +1,6 @@
 import { resolve } from "node:path";
 import {
-	convertToPng,
-	formatDimensionNote,
-	resizeImage,
+	getDocsPath,
 	type ExtensionAPI,
 	type ExtensionFactory,
 	type ExtensionToolContext,
@@ -38,6 +36,7 @@ import {
 import { NodeReplRuntime } from "./node-repl.ts";
 import {
 	buildCodemodeDescription,
+	buildModelReference,
 	buildReplPromptGuidelines,
 	buildReplResetNotice,
 	CODEMODE_TOOL_NAME,
@@ -45,6 +44,7 @@ import {
 	REPL_RESET_MESSAGE_TYPE,
 } from "./prompt.ts";
 import { replRenderers } from "./renderer.ts";
+import { processImage, type ProcessImageOptions } from "./vendor/pi-codemode/image-process.ts";
 import {
 	appendAliveCompactionNotice,
 	branchNeedsReplResetNotice,
@@ -79,6 +79,9 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 	return (pi: ExtensionAPI) => {
 		const config = createReplConfig(pi, options);
 		const toolCatalogCache = createReplToolCatalogCache();
+		// Pi's model API is independent of the tools exposed by the loadout, even in pure mode.
+		const modelDocsPath = resolve(getDocsPath(), "codemode.md");
+		const modelReference = buildModelReference(modelDocsPath);
 
 		let runtime: NodeReplRuntime | undefined;
 		let runtimeCwd: string | undefined;
@@ -160,7 +163,7 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 			label: CODEMODE_TOOL_NAME,
 			exposure: "model-only",
 			executionMode: "sequential",
-			description: buildCodemodeDescription("", {
+			description: buildCodemodeDescription(modelReference, {
 				maxViewChars: config.getSafeMaxViewChars(),
 			}),
 			promptSnippet: REPL_PROMPT_SNIPPET,
@@ -177,6 +180,7 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 			prepareLoadout(loadout) {
 				syncTimeoutSchemaDescription();
 				return prepareReplLoadout(loadout, {
+					modelReference,
 					freeform: config.useFreeform(),
 					mode: config.getEffectiveMode(),
 					inlineBudget: config.getEffectiveInlineBudget(),
@@ -248,10 +252,10 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 
 				const currentRuntime = ensureRuntime(ctx);
 				const calls: ReplNestedCallRecord[] = [];
-				const publish = () => {
-					onUpdate?.({ content: [], details: { calls: calls.map((c) => ({ ...c })) } });
+				const publish = (snapshot: ReplNestedCallRecord[]) => {
+					onUpdate?.({ content: [], details: { calls: snapshot } });
 				};
-				publish();
+				publish([]);
 
 				const activeMode = config.getEffectiveMode();
 				const getCurrentCallableTools = () =>
@@ -263,6 +267,9 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 				const toolBridge = ctx
 					? createReplToolBridge({
 							toolCallId,
+							modelRegistry: ctx.modelRegistry,
+							modelDocsPath,
+							sessionId: ctx.sessionManager.getSessionId(),
 							callableTools,
 							toolMetadata,
 							catalog: resolveReplToolCatalog(toolCatalogCache, callableTools, toolMetadata),
@@ -272,14 +279,14 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 							executeTool: (name, args, execOpts) => ctx.executeTool(name, args, execOpts),
 							calls,
 							signal,
-							onCallsUpdate: publish,
+							onCallsUpdate: onUpdate ? publish : undefined,
 						})
 					: undefined;
 
 				const imageSettings = pi.getSettings().images;
 				const resizeOptions = (
-					ctx?.model as { inputLimits?: { images?: { resize?: unknown } } } | undefined
-				)?.inputLimits?.images?.resize as Parameters<typeof resizeImage>[2];
+					ctx?.model as { inputLimits?: { images?: { resize?: ProcessImageOptions["resizeOptions"] } } } | undefined
+				)?.inputLimits?.images?.resize;
 
 				const result = await currentRuntime.execute(rawCode, {
 					id: toolCallId,
@@ -290,16 +297,8 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 					calls,
 					imageOptions: {
 						autoResizeImages: imageSettings?.autoResize ?? true,
-						blockImages: imageSettings?.blockImages ?? false,
 						...(resizeOptions ? { resizeOptions } : {}),
-						processors: {
-							convertToPng,
-							resizeImage: (bytes, mimeType, opts) =>
-								resizeImage(bytes, mimeType, opts as Parameters<typeof resizeImage>[2]),
-							formatDimensionNote,
-						},
-						modelId: ctx?.model?.id,
-						modelSupportsImages: ctx?.model ? ctx.model.input.includes("image") : undefined,
+						processImage,
 					},
 				});
 

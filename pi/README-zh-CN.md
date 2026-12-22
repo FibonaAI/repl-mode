@@ -12,6 +12,8 @@
   - `only`：类似 Pi 的 `codemode: only`，隐藏直接工具，在 `codemode` 里通过 `tools.*` 调用。
   - `pure`（默认）：类似 `only`，但 REPL 里没有 Pi 的内置工具，直接用 Node.js API。
 - **图片、MCP 和扩展工具**：`image()`、MCP 和扩展工具在 `codemode` 里始终可用（只有 `on` 模式下才能直接调用）。
+- **原图保存**：`image()` 按原始格式保存内存中的图片，只缩放或转换发给模型的预览。传入文件路径时直接引用原文件。
+- **Pi 模型**：用 `models.getAvailableOfType(type)` 查看可用模型。`models.classify()` 和 `models.generateImages()` 使用当前会话的凭据，Pi 会统计用量和费用。`models.*` 可以列出聊天模型，但不能调用它们。详见 [Pi 模型 API](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/codemode.md#models)。
 - **可选的 `$REPL_ENV`**：默认关闭；开启后 REPL 可以安装 npm 包，而不改动项目依赖。
 
 ## 安装
@@ -52,6 +54,7 @@ pi install npm:pi-repl-mode
 | 扩展工具 | `direct`（默认） | 直接调用 + `codemode` | 仅 `codemode` | 仅 `codemode` |
 | 扩展工具 | `codemode` / `deferred` | 仅 `codemode`¹ | 仅 `codemode` | 仅 `codemode` |
 | 扩展工具 | `model-only` | 仅直接调用 | 仅直接调用 | 仅直接调用 |
+| `models.*`（REPL 全局对象） | 无 | 仅 `codemode` | 仅 `codemode` | 仅 `codemode` |
 | `image(input)`（REPL 全局函数） | 无 | 仅 `codemode` | 仅 `codemode` | 仅 `codemode` |
 
 在 `codemode` 里，Pi 内置工具、MCP 工具和扩展工具通过 `tools.<name>(args)` 调用，`image(input)` 是 REPL 的全局函数。  

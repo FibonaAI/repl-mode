@@ -6,11 +6,15 @@ import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
+	renderImageProcess,
+	renderModelGlobals,
 	resolvePiNodeModules,
 	stripSourceMapComment,
 	VENDORED_FILES,
 } from "../scripts/sync-pi-codemode.mjs";
 import { buildFreeformInputDescription } from "../src/freeform.ts";
+import { MODEL_METHODS } from "../src/tools-proxy.mjs";
+import { bindModelGlobals } from "../src/vendor/pi-codemode/model-globals.ts";
 import {
 	createReplCodemodeSection,
 	getReplDirectCallError,
@@ -18,17 +22,26 @@ import {
 	prepareReplLoadout,
 } from "../src/loadout.ts";
 
-// `src/vendor/pi-codemode/` holds a read-only copy of the zero-dependency subset of
-// `@earendil-works/pi-codemode` (names, declarations, ranking, discovery). This test fails when
+// `src/vendor/pi-codemode/` holds Pi’s discovery modules, model globals, and `processImage`. This test fails when
 // a Pi upgrade changes upstream files so `node pi/scripts/sync-pi-codemode.mjs` can re-sync them.
 
 const VENDOR_DIR = resolve(fileURLToPath(new URL("../src/vendor/pi-codemode", import.meta.url)));
 const piNodeModules = resolvePiNodeModules();
 
 test(
-	"vendored pi-codemode files match installed @earendil-works/pi-codemode byte for byte",
+	"vendored discovery, model globals, and image-process match the installed Pi release",
 	{ skip: !piNodeModules && "Pi install not found; set PI_NODE_MODULES" },
 	() => {
+		assert.equal(
+			readFileSync(join(VENDOR_DIR, "model-globals.ts"), "utf8"),
+			renderModelGlobals(piNodeModules),
+			"Pi model globals drifted; run node pi/scripts/sync-pi-codemode.mjs",
+		);
+		assert.equal(
+			readFileSync(join(VENDOR_DIR, "image-process.ts"), "utf8"),
+			renderImageProcess(piNodeModules),
+			"Pi image-process drifted; run node pi/scripts/sync-pi-codemode.mjs",
+		);
 		const upstreamDist = join(piNodeModules, "@earendil-works/pi-codemode/dist");
 		for (const file of VENDORED_FILES) {
 			const vendored = readFileSync(join(VENDOR_DIR, file), "utf8");
@@ -41,6 +54,30 @@ test(
 		}
 	},
 );
+
+test("tools-proxy MODEL_METHODS matches vendored Pi model globals", () => {
+	const createModelGlobals = bindModelGlobals("docs/codemode.md", (text) => text);
+	const stubRuntime = {
+		getModelsOfType: () => [],
+		getAvailableOfType: async () => [],
+		getModelOfType: () => undefined,
+		classify: async () => ({ stopReason: "stop", answers: {} }),
+		generateImages: async () => ({ stopReason: "stop", output: [] }),
+	};
+	const upstreamNames = createModelGlobals(
+		stubRuntime,
+		"parity",
+		undefined,
+		[],
+		() => {},
+		() => {},
+		() => {},
+	).map(({ name }) => {
+		assert.match(name, /^models\./);
+		return name.slice("models.".length);
+	});
+	assert.deepEqual([...MODEL_METHODS].sort(), [...upstreamNames].sort());
+});
 
 test(
 	"createReplCodemodeSection in mode='on' and mode='only' matches Pi 1.10 createCodemodeSection byte for byte",
