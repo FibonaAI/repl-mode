@@ -9,7 +9,7 @@ export function buildReplToolIntro({ maxViewChars = DEFAULT_MAX_VIEW_CHARS } = {
     "Execute standard JavaScript in a persistent Bun REPL (isolated child process).",
     "- Runtime: standard Bun and Node.js APIs, top-level `await`, `await import(...)`, and `require(...)` work; top-level `return` does not; the REPL's own Bun runtime (`process.execPath`) is isolated from the workspace, while subprocesses use the workspace environment.",
     "- State: all cells share one top-level scope. Variables, functions, and imports persist until reset. You are notified on reset; a timeout interrupts the current cell and preserves state when possible.",
-    "- Bindings: use `var` for reusable top-level variables, including module imports, and `function` for helpers. Repeating a top-level `const` or `let` declaration throws `SyntaxError`. A later `var` cannot replace that binding.",
+    "- Bindings: declare all top-level variables (including imports) with `var` and helpers with `function` — never top-level `const`/`let` (redeclaring throws `SyntaxError`, and a later `var` cannot replace it).",
     `- Output: only explicit output (\`console.log\`, stdout/stderr, \`image(input)\`) enters context. Output over ${maxViewChars} characters is truncated.`,
     '- Images: `image(input)` attaches an image (file path, `Buffer`/`Uint8Array`, `data:` URL, or `{ type: "image", data, mimeType }`) to the output.',
   ];
@@ -30,9 +30,9 @@ export function buildReplPromptGuidelines({
   const base = [
     "In `codemode`, work directly in code to solve tasks, build utilities, or compose available tools.",
     "Work efficiently: handle computation, data processing, multi-step orchestration, and independent async work (`Promise.all` / `Promise.allSettled`) in one cell to avoid unnecessary round trips.",
-    "Use persistent storage effectively: reuse data and functions across turns (in the REPL or in files as appropriate), offload large results to variables or files, and bring only the information you need into context.",
+    "Use persistent state effectively: bind top-level imports, data, and helpers with `var` / `function` so they stay reusable across turns, offload large results to variables or files, and bring only the information you need into context.",
     `The REPL has a memory limit (${maxMemoryMiB} MiB) and is killed and reset if exceeded; manage variables and memory carefully to avoid unbounded growth.`,
-    "Subprocesses have no default timeout: set `timeout` or manage termination yourself (a blocking subprocess resets the REPL on cell timeout; async ones keep running).",
+    "Subprocesses have no default timeout: set `timeout` or manage termination yourself, and prefer awaiting async subprocesses over blocking `*Sync` calls for long or concurrent commands (a blocking subprocess resets the REPL on cell timeout; unawaited async ones keep running).",
     "Context compaction only summarizes conversation history; the persistent Bun REPL stays alive. Store key working state, notes, or parsed data in top-level variables so you can inspect them after compaction to restore context and continue.",
   ];
   return allowPackageInstall ? [...base, PACKAGE_INSTALL_GUIDELINE] : base;

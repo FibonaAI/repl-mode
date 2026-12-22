@@ -452,7 +452,7 @@ test("replMode.mode='on' keeps built-in & extension tools declared while replaci
 	assert.equal(sections.repl_mode, undefined);
 	assert.match(sections.rules ?? "", /In `codemode`, work directly in code to solve tasks, build utilities, or compose available tools\./);
 	assert.match(sections.rules ?? "", /Work efficiently: handle computation, data processing, multi-step orchestration, and independent async work \(`Promise\.all` \/ `Promise\.allSettled`\) in one cell to avoid unnecessary round trips\./);
-	assert.match(sections.rules ?? "", /Use persistent storage effectively: reuse data and functions across turns \(in the REPL or in files as appropriate\), offload large results to variables or files, and bring only the information you need into context\./);
+	assert.match(sections.rules ?? "", /Use persistent state effectively: bind top-level imports, data, and helpers with `var` \/ `function` so they stay reusable across turns, offload large results to variables or files, and bring only the information you need into context\./);
 	assert.doesNotMatch(sections.rules ?? "", /Prefer `codemode` over chaining|use Node\.js modules/i);
 	assert.match(sections.rules ?? "", /The REPL has a memory limit \(512 MiB\) and is killed and reset if exceeded/);
 	assert.match(sections.rules ?? "", /Subprocesses have no default timeout:/);
@@ -518,7 +518,7 @@ test("replMode.mode='only' reuses Pi native hiddenDeclarations, nested tool cata
 	assert.equal(sections.repl_mode, undefined);
 	assert.match(sections.rules ?? "", /In `codemode`, work directly in code to solve tasks, build utilities, or compose available tools\./);
 	assert.match(sections.rules ?? "", /Work efficiently:.*`Promise\.all` \/ `Promise\.allSettled`/);
-	assert.match(sections.rules ?? "", /Use persistent storage effectively: reuse data and functions across turns/);
+	assert.match(sections.rules ?? "", /Use persistent state effectively: bind top-level imports, data, and helpers with `var` \/ `function`/);
 	assert.doesNotMatch(sections.rules ?? "", /Prefer `codemode` over chaining individual tool calls|use Node\.js modules/i);
 	assert.match(sections.rules ?? "", /Context compaction only summarizes conversation history/);
 	assert.doesNotMatch(sections.rules ?? "", /\{ \.\.\. \}/);
@@ -1638,7 +1638,7 @@ test("replMode.mode='pure' excludes Pi built-in file/shell tools while retaining
 	const pureSections = replayPromptSections(pureNoPlugins.seenContexts[0].messages);
 	assert.match(pureSections.rules ?? "", /In `codemode`, work directly in code to solve tasks, build utilities, or compose available tools\./);
 	assert.match(pureSections.rules ?? "", /Work efficiently:.*`Promise\.all` \/ `Promise\.allSettled`/);
-	assert.match(pureSections.rules ?? "", /Use persistent storage effectively: reuse data and functions across turns/);
+	assert.match(pureSections.rules ?? "", /Use persistent state effectively: bind top-level imports, data, and helpers with `var` \/ `function`/);
 	assert.doesNotMatch(pureSections.rules ?? "", /Prefer `codemode` over chaining|use Node\.js modules/i);
 	assert.doesNotMatch(pureSections.rules ?? "", /Built-in file and shell tools are disabled/);
 	assert.doesNotMatch(pureSections.rules ?? "", /unified live workspace for reasoning and action|complete each deterministic stretch/);
