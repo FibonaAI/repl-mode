@@ -2,7 +2,13 @@ import { comparableName } from "./vendor/pi-codemode/names.js";
 
 export const EMPTY_FROZEN_TOOLS = Object.freeze([]);
 export const segmentsOf = (name) => name.split("__").map(comparableName);
-const MODEL_METHODS = ["getModelsOfType", "getAvailableOfType", "getModelOfType", "classify", "generateImages"];
+export const MODEL_METHODS = Object.freeze([
+	"getModelsOfType",
+	"getAvailableOfType",
+	"getModelOfType",
+	"classify",
+	"generateImages",
+]);
 const DISCOVERY_GLOBALS = ["api", "searchTools", "describeTool", "describeNamespace"];
 const startsWithSegments = (segments, start) => start.every((segment, index) => segments[index] === segment);
 

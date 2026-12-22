@@ -13,6 +13,8 @@ import {
 	VENDORED_FILES,
 } from "../scripts/sync-pi-codemode.mjs";
 import { buildFreeformInputDescription } from "../src/freeform.ts";
+import { MODEL_METHODS } from "../src/tools-proxy.mjs";
+import { bindModelGlobals } from "../src/vendor/pi-codemode/model-globals.ts";
 import {
 	createReplCodemodeSection,
 	getReplDirectCallError,
@@ -52,6 +54,30 @@ test(
 		}
 	},
 );
+
+test("tools-proxy MODEL_METHODS matches vendored Pi model globals", () => {
+	const createModelGlobals = bindModelGlobals("docs/codemode.md", (text) => text);
+	const stubRuntime = {
+		getModelsOfType: () => [],
+		getAvailableOfType: async () => [],
+		getModelOfType: () => undefined,
+		classify: async () => ({ stopReason: "stop", answers: {} }),
+		generateImages: async () => ({ stopReason: "stop", output: [] }),
+	};
+	const upstreamNames = createModelGlobals(
+		stubRuntime,
+		"parity",
+		undefined,
+		[],
+		() => {},
+		() => {},
+		() => {},
+	).map(({ name }) => {
+		assert.match(name, /^models\./);
+		return name.slice("models.".length);
+	});
+	assert.deepEqual([...MODEL_METHODS].sort(), [...upstreamNames].sort());
+});
 
 test(
 	"createReplCodemodeSection in mode='on' and mode='only' matches Pi 1.10 createCodemodeSection byte for byte",
