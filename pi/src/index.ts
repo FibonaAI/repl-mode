@@ -29,6 +29,7 @@ import {
 } from "./config.ts";
 import { readFreeformTimeout, REPL_FREEFORM_SAMPLING } from "./freeform.ts";
 import {
+	getReplDirectCallError,
 	getScriptReach,
 	isExposedReplTool,
 	prepareReplCodemodeSection,
@@ -185,6 +186,9 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 					listedDirectTools,
 					pendingNamespaces: config.getPendingNamespaces(),
 				});
+			},
+			directCallError(name, loadout) {
+				return getReplDirectCallError(name, loadout, config.getEffectiveMode());
 			},
 			reachesTools(input) {
 				return config.hasPendingNamespacesApi()
