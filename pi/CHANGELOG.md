@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.3.0] - 2026-12-22
+
+### Added
+
+- Configurable `replMode.maxViewChars` setting (default `50000`), passed per cell so changing it across `/reload` preserves the live REPL (#14).
+- Pi 1.11+ `ToolDefinition.directCallError` support (`getReplDirectCallError`) so direct calls to script-only (`codemode`, unloaded `deferred`, or MCP) tools guide the model to `await tools.<id>(args)` in `codemode` instead of returning a generic not-found error, while respecting `pure`-mode exclusions (#15).
+
+### Changed
+
+- Improved inline output formatting: collapse bare `\r` progress frames while preserving CRLF line endings and raw uncollapsed spill files; switch oversized cell output and subprocess error streams to 1/3-head + 2/3-tail line-boundary middle truncation with omitted character/line ranges; share one `maxViewChars` budget across output and errors with a single spill file (#14).
+- Surfaced effective output (`maxViewChars`), memory (`maxMemoryMiB`), and timeout limits once to the model, unified timeout messages to seconds, and clarified top-level `var` / `function` vs `const` / `let` binding rules across REPL cells (#8, #14).
+- Synced vendored `@earendil-works/pi-codemode` (`discovery.js`, `discovery.d.ts`) to Pi `1.11.0` and expanded exposure, error-handling, CLI E2E, and live smoke test coverage (#10, #15).
+
+### Fixed
+
+- Deduplicated subprocess error `output` arrays (`[null, stdout, stderr]`), rendered text streams as bounded multiline blocks with ANSI escape stripping, summarized binary buffers by byte count, and preserved inherited/custom error inspectors (#13).
+- Guarded Pi tool registration, `promptGuidelines`, `prepareLoadout`, and `session_start` against invalid limit settings so bad configuration surfaces cleanly at execution time instead of breaking extension load (#14).
+- Renamed `pi/README.zh-CN.md` to `pi/README-zh-CN.md` so npm packages and displays English `README.md` directly without a staging step (#12).
+
 ## [0.2.0] - 2026-12-18
 
 ### Added
