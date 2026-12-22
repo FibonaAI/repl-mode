@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.3.0] - 2026-12-22
+
+### Added
+
+- Configurable `options.maxViewChars` option (default `50000`), validated on plugin load and passed per cell (#14).
+
+### Changed
+
+- Improved inline output formatting: collapse bare `\r` progress frames while preserving CRLF line endings and raw uncollapsed spill files; switch oversized cell output and subprocess error streams to 1/3-head + 2/3-tail line-boundary middle truncation with omitted character/line ranges; share one `maxViewChars` budget across output and errors with a single spill file (#14).
+- Surfaced effective output (`maxViewChars`) and memory (`maxMemoryMiB`) limits once to the model (#14).
+
+### Fixed
+
+- Deduplicated subprocess error `output` arrays (`[null, stdout, stderr]`), rendered text streams as bounded multiline blocks with ANSI escape stripping, summarized binary buffers by byte count, and preserved inherited/custom error inspectors (#13).
+- Only reported `fullOutputPath` when writing the spill file succeeds, avoiding broken file references on spill failure (#14).
+
 ## [0.2.0] - 2026-12-18
 
 ### Added
