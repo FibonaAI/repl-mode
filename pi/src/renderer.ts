@@ -5,35 +5,16 @@ import {
 	type ToolRenderers,
 } from "@earendil-works/pi-coding-agent";
 import { Container, Spacer, Text, type Component } from "@earendil-works/pi-tui";
-import type { ReplNestedCallRecord } from "./bridge.ts";
+import { formatCall, formatCost } from "./vendor/pi-codemode/model-globals.ts";
 import type { NodeReplToolDetails } from "./node-repl.ts";
 import { CODEMODE_TOOL_NAME } from "./prompt.ts";
 
 const CODE_PREVIEW_LINES = 10;
 const CALL_PREVIEW_COUNT = 8;
 const OUTPUT_PREVIEW_LINES = 5;
-const COLLAPSED_ARGS_CHARS = 80;
 
 function replaceTabs(text: string): string {
 	return text.replace(/\t/g, "   ");
-}
-
-function formatDuration(ms: number | undefined): string {
-	if (ms === undefined) return "";
-	return ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(1)}s`;
-}
-
-function statusIcon(call: ReplNestedCallRecord, theme: Theme): string {
-	switch (call.status) {
-		case "running":
-			return theme.fg("warning", "…");
-		case "ok":
-			return theme.fg("success", "✓");
-		case "error":
-			return theme.fg("error", "✗");
-		case "cancelled":
-			return theme.fg("muted", "⊘");
-	}
 }
 
 function formatExpandHint(
@@ -46,21 +27,6 @@ function formatExpandHint(
 	return hint
 		? `${theme.fg("muted", `... (${hidden} more ${noun},`)} ${hint}${theme.fg("muted", ")")}`
 		: theme.fg("muted", `... (${hidden} more ${noun})`);
-}
-
-function formatCall(call: ReplNestedCallRecord, theme: Theme, expanded: boolean): string {
-	const args =
-		!expanded && call.args.length > COLLAPSED_ARGS_CHARS
-			? `${call.args.slice(0, COLLAPSED_ARGS_CHARS - 3)}...`
-			: call.args;
-	const duration = formatDuration(call.durationMs);
-	let line = `${statusIcon(call, theme)} ${theme.fg("toolTitle", call.name)}`;
-	if (args) line += ` ${theme.fg("muted", args)}`;
-	if (duration) line += ` ${theme.fg("dim", duration)}`;
-	if (expanded && call.error) {
-		line += `\n    ${theme.fg("error", call.error.split("\n").join("\n    "))}`;
-	}
-	return line;
 }
 
 class VisualPreview implements Component {
@@ -175,6 +141,11 @@ export const replRenderers: ToolRenderers = {
 					? `${theme.fg("muted", `... (${calls.length - shown.length} earlier calls,`)} ${hint}${theme.fg("muted", ")")}`
 					: theme.fg("muted", `... (${calls.length - shown.length} earlier calls)`);
 				lines.unshift(prefix);
+			}
+			const priced = calls.filter((call) => call.cost);
+			if (priced.length > 1) {
+				const total = priced.reduce((sum, call) => sum + (call.cost ?? 0), 0);
+				lines.push(theme.fg("muted", `Model calls: ${formatCost(total)}`));
 			}
 			component.addChild(new Spacer(1));
 			component.addChild(new Text(lines.join("\n"), 0, 0));

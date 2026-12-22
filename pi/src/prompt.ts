@@ -59,6 +59,15 @@ export function buildReplPromptGuidelines(options: ReplPromptGuidelinesOptions =
 	return options.allowPackageInstall ? [...base, PACKAGE_INSTALL_GUIDELINE] : base;
 }
 
+/** Pi-only `models.*` reference appended to the `codemode` description. */
+export function buildModelReference(docsPath: string): string {
+	return [
+		'Models: `await models.getAvailableOfType(type)` lists "chat", "classifier" or "image" models.',
+		"`models.classify()` and `models.generateImages()` use session credentials.",
+		`See Models in ${docsPath} for request/response shapes (print results with \`console.log()\` and attach images with \`image()\`).`,
+	].join(" ");
+}
+
 export function buildCodemodeDescription(
 	nestedCatalogSection = "",
 	options: CodemodeDescriptionOptions = {},

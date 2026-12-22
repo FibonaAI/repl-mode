@@ -103,14 +103,17 @@ test("Persistent Node REPL uses standard Node.js semantics, explicit output only
 	assert.equal(out, "first\ndbg 99");
 	assert.doesNotMatch(out, /<console_output>|==> text|\{ ok: true \}/);
 
-	// QuickJS codemode-only DSL globals must not be injected
+	// models is a host bridge like tools, not a QuickJS script control or storage primitive.
 	const globalsCheck = await runtime.execute(
 		"console.log(JSON.stringify({ text: typeof text, exit: typeof exit, store: typeof store, load: typeof load, models: typeof models }))",
 	);
 	assert.equal(
 		resultText(globalsCheck),
-		'{"text":"undefined","exit":"undefined","store":"undefined","load":"undefined","models":"undefined"}',
+		'{"text":"undefined","exit":"undefined","store":"undefined","load":"undefined","models":"object"}',
 	);
+	const noSession = await runtime.execute('await models.getAvailableOfType("image")');
+	assert.equal(noSession.isError, true);
+	assert.match(resultText(noSession), /requires an active Pi session context/);
 });
 
 test("Node REPL runs in isolated child processes with separate PIDs, chdir, stdout capture, and writable crypto", async (t) => {
@@ -145,7 +148,6 @@ test("Node REPL runs in isolated child processes with separate PIDs, chdir, stdo
 	writeFileSync(join(subDir, "dot.png"), TINY_PNG_BYTES);
 	const chdirRes = await first.runtime.execute(
 		'process.chdir("./sub"); const m = await import("./local.mjs"); image("./dot.png"); console.log(JSON.stringify({ cwd: process.cwd(), tag: m.tag }))',
-		{ imageOptions: { autoResizeImages: false } },
 	);
 	assert.equal(chdirRes.isError, undefined);
 	assert.equal(chdirRes.details.imageCount, 1);
@@ -558,9 +560,7 @@ test("Node REPL image() accepts local file, Buffer, cross-realm Uint8Array, data
 	const imgPath = join(cwd, "dot.png");
 	writeFileSync(imgPath, TINY_PNG_BYTES);
 
-	const fromFile = await runtime.execute('image("./dot.png")', {
-		imageOptions: { autoResizeImages: false },
-	});
+	const fromFile = await runtime.execute('image("./dot.png")');
 	assert.equal(fromFile.isError, undefined);
 	assert.equal(fromFile.details.imageCount, 1);
 	assert.equal(fromFile.details.savedImages, undefined);
@@ -575,7 +575,6 @@ image(new Uint8Array(buf));
 image("data:image/png;base64,${TINY_PNG_BASE64}");
 image({ image_url: "data:image/png;base64,${TINY_PNG_BASE64}" });
 image({ type: "image", data: "${TINY_PNG_BASE64}", mimeType: "image/png" });`,
-		{ imageOptions: { autoResizeImages: false } },
 	);
 	assert.equal(fromMem.isError, undefined);
 	assert.equal(fromMem.details.imageCount, 5);
@@ -590,6 +589,23 @@ image({ type: "image", data: "${TINY_PNG_BASE64}", mimeType: "image/png" });`,
 	const remoteObjErr = await runtime.execute('image({ image_url: "https://example.com/a.png" })');
 	assert.equal(remoteObjErr.isError, true);
 	assert.match(remoteObjErr.details.error, /remote HTTP\(S\) URLs/i);
+});
+
+test("image() keeps saved originals when preview fails", async (t) => {
+	const { runtime } = createRuntime(t);
+	const code = `image("data:image/png;base64,${TINY_PNG_BASE64}")`;
+	for (const processImage of [
+		async () => ({ ok: false, message: "[Image omitted: could not be resized below the inline image size limit.]" }),
+		async () => { throw new Error("decode failed"); },
+	]) {
+		const result = await runtime.execute(code, { imageOptions: { processImage } });
+		assert.equal(result.details.savedImages?.length, 1);
+		assert.deepEqual(readFileSync(result.details.savedImages[0]), TINY_PNG_BYTES);
+		assert.ok(resultText(result).includes(result.details.savedImages[0]));
+		assert.match(resultText(result), /Image omitted:/);
+		assert.equal(result.content.some(b => b.type === "image"), false);
+		assert.equal(result.details.imageCount, undefined);
+	}
 });
 
 test("Node REPL coalesced output preserves line/stream ordering, ignores final expressions, and flushes before timeout", async (t) => {

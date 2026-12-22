@@ -9,7 +9,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const EXTENSION_ROOT = resolve(HERE, "..");
 
 const TINY_PNG_BASE64 =
-	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aRX0AAAAASUVORK5CYII=";
+	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 const TINY_PNG_BYTES = Buffer.from(TINY_PNG_BASE64, "base64");
 
 function resolvePiNodeModules() {
@@ -442,7 +442,8 @@ test("replMode.mode='on' keeps built-in & extension tools declared while replaci
 	assert.doesNotMatch(codemodeDesc, /final expressions are not printed/i);
 	assert.doesNotMatch(codemodeDesc, /to disk/i);
 	assert.doesNotMatch(codemodeDesc, /REPL_ENV|npm/);
-	assert.doesNotMatch(codemodeDesc, /QuickJS|@options|store\(|load\(|text\(|exit\(|models/);
+	assert.doesNotMatch(codemodeDesc, /QuickJS|@options|store\(|load\(|text\(|exit\(/);
+	assert.match(codemodeDesc, /models\.classify.*models\.generateImages.*codemode\.md.*console\.log\(\).*image\(\)/);
 	// Pi 1.10: mode='on' annotates structured-output direct tools (read/bash) and leaves plain-text tools clean
 	assert.match(declared.get("bash").description, /Codemode: `tools\.bash\(args\)` resolves to/);
 	assert.doesNotMatch(declared.get("custom_echo").description, /Codemode:/);
@@ -503,7 +504,8 @@ test("replMode.mode='only' reuses Pi native hiddenDeclarations, nested tool cata
 	const codemodeDesc = declared.get("codemode").description;
 	assert.match(codemodeDesc, /persistent Node\.js REPL/);
 	assert.doesNotMatch(codemodeDesc, /Nested tools:/);
-	assert.doesNotMatch(codemodeDesc, /QuickJS|@options|store\(|models/);
+	assert.doesNotMatch(codemodeDesc, /QuickJS|@options|store\(/);
+	assert.match(codemodeDesc, /models\.classify.*models\.generateImages.*codemode\.md.*console\.log\(\).*image\(\)/);
 
 	// Pi 1.10: catalog lives in <codemode> system prompt section; hidden direct tools are always inlined,
 	// while non-direct codemode namespaces are listed with one-line summaries when inlineBudget=0 (default).
@@ -2673,4 +2675,293 @@ test("Pi 1.11 directCallError guides direct calls to codemode/deferred tools whi
 	const disabledResult = session.messages.find((m) => m.role === "toolResult" && m.toolCallId === "call-helper-off");
 	assert.equal(disabledResult.isError, true);
 	assert.equal(messageText(disabledResult), "Tool helper_tool not found");
+});
+
+function cellSteps(...cells) {
+	return [...cells.map((code, i) => ({
+		content: [{ type: "toolCall", id: `cell-${i}`, name: "codemode", arguments: { code } }],
+		stopReason: "toolUse",
+	})), { content: [{ type: "text", text: "done" }], stopReason: "stop" }];
+}
+
+test("image() saves original BMPs once and prepares resized PNG previews via Pi utilities", async (t) => {
+	const { session, cwd } = await createTestSession(t, {
+		steps: cellSteps('var bmp = require("node:fs").readFileSync("wide.bmp"); image(bmp); image(bmp);'),
+	});
+	// 24-bit BMP, wider than Pi's default 2000 px limit.
+	const bmp = Buffer.alloc(54 + 2400 * 12 * 3);
+	bmp.write("BM");
+	for (const [offset, value] of [[2, bmp.length], [10, 54], [14, 40], [18, 2400], [22, 12]]) {
+		bmp.writeUInt32LE(value, offset);
+	}
+	bmp.writeUInt16LE(1, 26);
+	bmp.writeUInt16LE(24, 28);
+	writeFileSync(join(cwd, "wide.bmp"), bmp);
+	await session.prompt("show images", { expandPromptTemplates: false });
+	const result = session.messages.find(m => m.role === "toolResult");
+	assert.equal(result.details.savedImages.length, 1);
+	const [path] = result.details.savedImages;
+	assert.match(path, /\.bmp$/);
+	assert.deepEqual(readFileSync(path), bmp);
+	assert.match(messageText(result), /original 2400x12, displayed at 2000x10/);
+	const previews = result.content.filter(b => b.type === "image");
+	assert.equal(previews.length, 2);
+	assert.ok(previews.every(b => b.mimeType === "image/png" && Buffer.from(b.data, "base64").readUInt32BE(16) === 2000));
+});
+
+test("image() omits undecodable PNG and BMP previews while keeping saved originals", async (t) => {
+	const badCrcPng = Buffer.from(
+		"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aRX0AAAAASUVORK5CYII=",
+		"base64",
+	);
+	const truncatedPng = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(8)]);
+	const badBmp = Buffer.concat([Buffer.from("BM"), Buffer.alloc(198, 0x78)]);
+	const { session } = await createTestSession(t, {
+		steps: cellSteps(`
+			image(Buffer.from("${badCrcPng.toString("base64")}", "base64"));
+			image(Buffer.from("${truncatedPng.toString("base64")}", "base64"));
+			image(Buffer.from("${badBmp.toString("base64")}", "base64"));
+		`),
+	});
+	await session.prompt("show bad images", { expandPromptTemplates: false });
+	const result = session.messages.find(m => m.role === "toolResult");
+	assert.equal(result.isError, false);
+	assert.equal(result.content.some(b => b.type === "image"), false);
+	assert.equal(result.details.imageCount, undefined);
+	assert.equal(result.details.savedImages?.length, 3);
+	const [p1, p2, p3] = result.details.savedImages;
+	assert.match(p1, /\.png$/);
+	assert.match(p2, /\.png$/);
+	assert.match(p3, /\.bmp$/);
+	assert.deepEqual(readFileSync(p1), badCrcPng);
+	assert.deepEqual(readFileSync(p2), truncatedPng);
+	assert.deepEqual(readFileSync(p3), badBmp);
+	const text = messageText(result);
+	for (const p of [p1, p2, p3]) assert.ok(text.includes(p));
+	assert.equal((text.match(/\[Image omitted:/g) ?? []).length, 3);
+});
+
+async function registerModelFixture(modelRuntime, run) {
+	const { ai } = await loadPiPackages();
+	const base = {
+		provider: "fixture", name: "Fixture", input: ["text", "image"], baseUrl: "https://fixture.invalid",
+		headers: { "x-private": "fixture-header" }, contextWindow: 1024,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	};
+	modelRuntime.registerNativeProvider(ai.createProvider({
+		id: "fixture",
+		auth: { apiKey: { name: "fixture", resolve: async () => ({ auth: { apiKey: "fixture-secret" } }) } },
+		models: [
+			{ ...base, type: "classifier", id: "judge", api: "fixture-classifier" },
+			{ ...base, type: "image", id: "paint", api: "fixture-image" },
+		],
+		classifiers: { "fixture-classifier": { classify: run } },
+		images: { "fixture-image": { generateImages: run } },
+	}));
+}
+
+const judgeInput = `{ state: { msg: "private" }, questions: {
+	ok: { type: "bool", instructions: "Valid?", criteria: { true: "yes", false: "no" } }
+} }`;
+
+test("models.* uses the session registry in pure mode, keeps credentials on the host and reports usage", async (t) => {
+	const { modelRuntime, session, sessionManager, seenContexts, extResult } = await createTestSession(t, {
+		steps: cellSteps(
+			`var list = models.getAvailableOfType;
+			var [judge] = await list("classifier", "fixture");
+			var [paint] = await models.getModelsOfType("image", "fixture");
+			var chat = await models.getModelOfType("chat", "test-provider", "test-model");
+			console.log(JSON.stringify([judge.id, paint.id, chat.id, judge.headers, paint.headers, chat.headers,
+				await models.getModelOfType("chat", "fixture", "missing") === undefined]));`,
+			`var [pic] = await list("image", "fixture");
+			var drawn = await models.generateImages({ ...pic, baseUrl: "https://untrusted.invalid", headers: { bad: "bad" } },
+				{ input: [{ type: "text", text: "private prompt" }] }, { aspectRatio: " 1:1 ", size: "1K" });
+			image(drawn.output[0]);
+			var answer = await models.classify({ provider: judge.provider, id: judge.id }, { ...${judgeInput}, images: drawn.output });
+			console.log(answer.answers.ok.probability);`,
+			`await models.generateImages(paint, { input: [{ type: "text", text: "unshown" }] }); throw new Error("late failure");`,
+		),
+	});
+	const requests = [];
+	await registerModelFixture(modelRuntime, async (model, context, options) => {
+		requests.push({ model, context, options });
+		const image = model.type === "image";
+		return {
+			provider: model.provider, model: model.id, api: model.api, stopReason: "stop", timestamp: Date.now(),
+			...(image ? { output: [{ type: "image", data: TINY_PNG_BASE64, mimeType: "image/png" }] }
+				: { answers: { ok: { type: "bool", probability: 0.9 } } }),
+			usage: {
+				input: 1, output: 2, totalTokens: 3, cacheRead: 0, cacheWrite: 0,
+				...(image ? { imageOutput: 2 } : { reasoning: 1 }),
+				cost: { input: 0, output: 0.01, cacheRead: 0, cacheWrite: 0, total: 0.01, totalFromProvider: image },
+			},
+		};
+	});
+	await session.prompt("models", { expandPromptTemplates: false });
+	const [catalog, generated, unshown] = session.messages.filter(m => m.role === "toolResult");
+	assert.equal(messageText(catalog), JSON.stringify(["judge", "paint", "test-model", null, null, null, true]));
+	assert.equal(catalog.usage, undefined);
+	assert.deepEqual(catalog.details.calls, []);
+	assert.match(replayDeclaredTools(seenContexts[0].messages).get("codemode").description, /models\.getAvailableOfType/);
+	assert.match(messageText(generated), /0\.9/);
+	assert.ok(generated.content.some(b => b.type === "image"), messageText(generated));
+	assert.doesNotMatch(messageText(generated), /did not show/);
+	assert.equal(unshown.isError, true);
+	assert.match(messageText(unshown), /did not show/);
+	assert.equal(unshown.usage.totalTokens, 3);
+	assert.equal(requests.length, 3);
+	assert.equal(requests[0].model.baseUrl, "https://fixture.invalid");
+	assert.equal(requests[0].options.apiKey, "fixture-secret");
+	assert.equal(requests[0].options.headers.bad, undefined);
+	assert.equal(requests[0].options.aspectRatio, "1:1");
+	assert.equal(requests[0].options.size, "1K");
+	assert.equal(requests[1].context.images[0].data, TINY_PNG_BASE64);
+	assert.ok(requests.every(r => r.options.sessionId === sessionManager.getSessionId()));
+	assert.deepEqual(generated.details.calls.map(c => [c.name, c.args, c.status, c.cost]), [
+		["models.generateImages", "fixture/paint", "ok", 0.01], ["models.classify", "fixture/judge", "ok", 0.01],
+	]);
+	assert.doesNotMatch(JSON.stringify(generated.details), /private|fixture-secret|iVBOR/);
+	assert.equal(generated.usage.totalTokens, 6);
+	assert.equal(generated.usage.imageOutput, 2);
+	assert.equal(generated.usage.reasoning, 1);
+	assert.equal(generated.usage.cost.total, 0.02);
+	assert.equal(generated.usage.cost.totalFromProvider, false);
+	const def = extResult.extensions.find(e => e.tools.has("codemode")).tools.get("codemode").definition;
+	const rendered = def.renderResult(generated, { expanded: true }, { fg: (_, text) => text }, { showImages: true });
+	assert.match(rendered.render(100).join("\n"), /Model calls: \$0\.02/);
+});
+
+test("models.* rejects invalid requests before dispatch and returns provider errors as values", async (t) => {
+	const { session, modelRuntime } = await createTestSession(t, {
+		settings: { replMode: { mode: "on", toolProtocol: "freeform" } },
+		steps: cellSteps(
+			`var judge = await models.Get_Model_Of_Type("classifier", "fixture", "judge");
+			var paint = { provider: "fixture", id: "paint" };
+			var draw = { input: [{ type: "text", text: "prompt" }] };
+			var bad = await Promise.allSettled([
+				models.getModelsOfType("unknown"), models.getAvailableOfType("chat", {}),
+				models.getModelOfType("image", "fixture/paint"),
+				models.classify(paint, {}), models.classify(null, {}),
+				models.classify({ provider: "test-provider", id: "test-model" }, ${judgeInput}),
+				models.generateImages({ provider: "fixture", id: "unknown" }, draw),
+				models.classify(judge, { state: {}, questions: {} }),
+				models.classify(judge, { state: {}, questions: { score: { type: "score", instructions: "?", criteria: [] } } }),
+				models.classify(judge, { ...${judgeInput}, images: [{}] }),
+				models.generateImages(paint, { input: [] }),
+				models.generateImages(paint, draw, { apiKey: "not allowed" }),
+				models.generateImages(paint, draw, { size: " " }),
+			]);
+			console.log(bad.length, bad.every(r => r.status === "rejected"), "getProviderAuth" in models, judge.headers);
+			var failed = await models.classify(judge, ${judgeInput});
+			console.log(failed.stopReason, failed.errorMessage);`,
+		),
+	});
+	let dispatched = 0;
+	await registerModelFixture(modelRuntime, async () => {
+		dispatched++;
+		return { stopReason: "error", errorMessage: "provider offline", answers: {} };
+	});
+	await session.prompt("validate models", { expandPromptTemplates: false });
+	const result = session.messages.find(m => m.role === "toolResult");
+	assert.equal(messageText(result), "13 true false undefined\nerror provider offline");
+	assert.equal(dispatched, 1);
+	assert.equal(result.isError, false);
+	assert.equal(result.details.calls[0].status, "error");
+	assert.equal(result.details.calls[0].error, "provider offline");
+});
+
+test("models.* shares four slots across classifiers and images, cancels queued work and keeps the REPL alive", async (t) => {
+	const { modelRuntime, session } = await createTestSession(t, {
+		settings: { replMode: { mode: "only" } },
+		steps: cellSteps(
+			`var judge = { provider: "fixture", id: "judge" };
+			var paint = { provider: "fixture", id: "paint" };
+			function batch(text) {
+				return Promise.all(Array.from({ length: 9 }, (_, i) => i % 2
+					? models.classify(judge, { ...${judgeInput}, state: { text } })
+					: models.generateImages(paint, { input: [{ type: "text", text }] })));
+			}
+			console.log((await batch("ok")).length);`,
+			'void batch("cancel").catch(() => {}); await new Promise(r => setTimeout(r, 40));',
+			'console.log((await batch("ok")).length);',
+		),
+	});
+	let active = 0, peak = 0, cancelled = 0, started = 0;
+	await registerModelFixture(modelRuntime, async (model, context, { signal }) => {
+		started++;
+		peak = Math.max(peak, ++active);
+		const cancel = (context.state?.text ?? context.input[0].text) === "cancel";
+		if (cancel) {
+			await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+			cancelled++;
+		} else {
+			await new Promise(resolve => setTimeout(resolve, 15));
+		}
+		active--;
+		return { stopReason: cancel ? "aborted" : "stop", ...(model.type === "image" ? { output: [] } : { answers: {} }) };
+	});
+	await session.prompt("schedule models", { expandPromptTemplates: false });
+	const [first, stopped, last] = session.messages.filter(m => m.role === "toolResult");
+	assert.equal(messageText(first), "9");
+	assert.equal(messageText(last), "9");
+	assert.equal(stopped.details.calls.length, 9);
+	assert.ok(stopped.details.calls.every(c => c.status === "cancelled"));
+	assert.equal(peak, 4);
+	assert.equal(cancelled, 4);
+	assert.equal(started, 22);
+});
+
+test("bridge keeps ok status for tools finishing after abort and preserves aborted model usage immutably", async () => {
+	const { createReplToolBridge } = await import(pathToFileURL(join(EXTENSION_ROOT, "src/bridge.ts")).href);
+	const controller = new AbortController();
+	let resolveTool;
+	let resolveModelA;
+	let resolveModelB;
+	const mkUsage = (total) => ({
+		input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2,
+		cost: { input: 0, output: total, cacheRead: 0, cacheWrite: 0, total, totalFromProvider: true },
+	});
+	const judge = { type: "classifier", provider: "fixture", id: "judge", api: "fixture-classifier" };
+	const calls = [];
+	let classifyIdx = 0;
+	const bridge = createReplToolBridge({
+		toolCallId: "abort-race",
+		signal: controller.signal,
+		calls,
+		callableTools: [{ name: "slow_write", description: "slow", parameters: {} }],
+		toolMetadata: [{ name: "slow_write", description: "slow", parameters: {} }],
+		executeTool: () => new Promise((r) => { resolveTool = r; }),
+		modelRegistry: {
+			getModelsOfType: () => [judge],
+			getAvailableOfType: async () => [judge],
+			getModelOfType: (t, p, id) => (t === "classifier" && p === "fixture" && id === "judge" ? judge : undefined),
+			classify: () => new Promise((r) => {
+				if (classifyIdx++ === 0) resolveModelA = r;
+				else resolveModelB = r;
+			}),
+			generateImages: async () => ({ stopReason: "aborted", output: [] }),
+		},
+	});
+
+	const toolPromise = bridge.getToolCaller("slow_write")({});
+	const modelCtx = { state: { a: 1 }, questions: { ok: { type: "bool", instructions: "?", criteria: { true: "y", false: "n" } } } };
+	const modelAPromise = bridge.models.call("classify", [judge, modelCtx]);
+	const modelBPromise = bridge.models.call("classify", [judge, modelCtx]);
+
+	controller.abort();
+	resolveTool({ isError: false, toolCall: { id: "nested-1" }, result: { content: [{ type: "text", text: "written" }] } });
+	assert.equal(await toolPromise, "written");
+	assert.equal(bridge.getCalls().find((c) => c.name === "slow_write")?.status, "ok");
+
+	resolveModelA({ stopReason: "stop", answers: {}, usage: mkUsage(0.5) });
+	await modelAPromise;
+	const deliveredUsage = bridge.models.usage;
+	assert.equal(deliveredUsage?.cost.total, 0.5);
+	assert.equal(bridge.getCalls().find((c) => c.name === "models.classify")?.status, "ok");
+
+	resolveModelB({ stopReason: "aborted", answers: {}, usage: mkUsage(0.25) });
+	await modelBPromise;
+	// Immutable aggregation ensures late settlements do not mutate an already delivered usage snapshot.
+	assert.equal(deliveredUsage.cost.total, 0.5);
+	assert.equal(bridge.models.usage?.cost.total, 0.75);
 });

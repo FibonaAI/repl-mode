@@ -620,6 +620,8 @@ function requireActiveBridge(callerName) {
 
 function invokeHost(span, payload) {
 	flushPendingText(span);
+	// Pi model arguments are JSON. Reject cycles and BigInt before registering a pending call.
+	if (payload.kind === "model") payload.args = jsonClone(payload.args);
 	const callId = nextHostCallId++;
 	return new Promise((resolveCall, rejectCall) => {
 		span.pendingHostCalls.set(callId, { resolve: resolveCall, reject: rejectCall });

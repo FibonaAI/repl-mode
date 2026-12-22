@@ -2,6 +2,7 @@ import { comparableName } from "./vendor/pi-codemode/names.js";
 
 export const EMPTY_FROZEN_TOOLS = Object.freeze([]);
 export const segmentsOf = (name) => name.split("__").map(comparableName);
+const MODEL_METHODS = ["getModelsOfType", "getAvailableOfType", "getModelOfType", "classify", "generateImages"];
 const DISCOVERY_GLOBALS = ["api", "searchTools", "describeTool", "describeNamespace"];
 const startsWithSegments = (segments, start) => start.every((segment, index) => segments[index] === segment);
 
@@ -24,7 +25,7 @@ function missingToolError(property, names, label = "tools", apiPrefix = "", hasP
 	} else if (names.length > 0 && names.length <= 20) {
 		message += ` Available: ${names.join(", ")}.`;
 	}
-	if (names.length > 0 || hasPending) {
+	if (label !== "models" && (names.length > 0 || hasPending)) {
 		message += ` await api("${apiPrefix}${property}") shows the APIs it may mean.`;
 	}
 	message += ` Check for a member with "${property}" in ${label}.`;
@@ -48,7 +49,7 @@ function resolveGuardedMember(property, { names, lookupExact, fallback, label, a
 }
 
 /**
- * Define `tools`, `ALL_TOOLS`, `api`, `searchTools`, `describeTool`, and `describeNamespace`
+ * Define `tools`, `models`, `ALL_TOOLS`, `api`, `searchTools`, `describeTool`, and `describeNamespace`
  * on a REPL context, wired to the active cell span and IPC host bridge.
  */
 export function defineToolGlobals(context, { getSpan, requireActiveBridge, invokeHost }) {
@@ -174,6 +175,25 @@ export function defineToolGlobals(context, { getSpan, requireActiveBridge, invok
 		},
 	});
 
+	// A saved method can be reused in later cells. Resolve the active span at call time.
+	const models = Object.create(null);
+	for (const name of MODEL_METHODS) {
+		models[name] = async (...args) => invokeHost(requireActiveBridge(`models.${name}()`), { kind: "model", name, args });
+	}
+	const modelProxy = new Proxy(Object.freeze(models), {
+		get(target, property) {
+			if (typeof property !== "string" || property === "then" || property === "toJSON" || property in Object.prototype) {
+				return target[property];
+			}
+			return resolveGuardedMember(property, {
+				names: MODEL_METHODS,
+				lookupExact: (name) => target[name],
+				fallback: () => undefined,
+				label: "models",
+			});
+		},
+	});
+
 	const discoveryDescriptors = Object.fromEntries(
 		DISCOVERY_GLOBALS.map((name) => [
 			name,
@@ -186,6 +206,7 @@ export function defineToolGlobals(context, { getSpan, requireActiveBridge, invok
 	);
 
 	Object.defineProperties(context, {
+		models: { value: modelProxy, writable: true, enumerable: true, configurable: true },
 		tools: { value: toolsProxy, enumerable: true, configurable: true },
 		ALL_TOOLS: { get: () => getSpan()?.allTools ?? EMPTY_FROZEN_TOOLS, enumerable: true, configurable: true },
 		...discoveryDescriptors,
