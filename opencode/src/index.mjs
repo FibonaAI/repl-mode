@@ -9,6 +9,7 @@ import {
   BunReplRuntime,
   DEFAULT_CELL_TIMEOUT_SECONDS,
   ensureReplEnvDir,
+  resolveMaxLineChars,
   resolveMaxViewChars,
 } from "./bun-repl.mjs";
 import {
@@ -59,6 +60,7 @@ export function normalizeOptions(defaults = {}, runtimeOptions = {}) {
   const toolProtocol = readChoice(merged.toolProtocol, TOOL_PROTOCOLS, "json", "toolProtocol");
   const maxMemoryMiB = resolveMaxMemoryMiB(merged.maxMemoryMiB);
   const maxViewChars = resolveMaxViewChars(merged.maxViewChars);
+  const maxLineChars = resolveMaxLineChars(merged.maxLineChars);
   const allowPackageInstall = Boolean(merged.allowPackageInstall);
   const parsedTimeout = Number(merged.defaultTimeout);
   const defaultTimeout =
@@ -94,6 +96,7 @@ export function normalizeOptions(defaults = {}, runtimeOptions = {}) {
     toolProtocol,
     maxMemoryMiB,
     maxViewChars,
+    maxLineChars,
     allowPackageInstall,
     defaultTimeout,
     inlineBudget,
@@ -313,6 +316,7 @@ export function createReplModePlugin(defaultOptions = {}) {
             defaultTimeout: opts.defaultTimeout,
             maxMemoryMiB: opts.maxMemoryMiB,
             maxViewChars: opts.maxViewChars,
+            maxLineChars: opts.maxLineChars,
             onUnexpectedExit(reason) {
               state.pendingResetReason = reason;
             },
@@ -450,6 +454,7 @@ export function createReplModePlugin(defaultOptions = {}) {
                 id: toolCtx?.id,
                 timeout: args?.timeout,
                 maxViewChars: opts.maxViewChars,
+                maxLineChars: opts.maxLineChars,
                 signal: cellController.signal,
                 toolBridge: bridge,
                 calls,

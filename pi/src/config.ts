@@ -7,7 +7,13 @@ import {
 	type PendingNamespace,
 } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_CODEMODE_INLINE_BUDGET } from "./loadout.ts";
-import { DEFAULT_CELL_TIMEOUT_SECONDS, DEFAULT_MAX_VIEW_CHARS, resolveMaxViewChars } from "./node-repl.ts";
+import {
+	DEFAULT_CELL_TIMEOUT_SECONDS,
+	DEFAULT_MAX_LINE_CHARS,
+	DEFAULT_MAX_VIEW_CHARS,
+	resolveMaxLineChars,
+	resolveMaxViewChars,
+} from "./node-repl.ts";
 import type { ReplMode } from "./prompt.ts";
 import { DEFAULT_MAX_MEMORY_MIB, resolveMaxMemoryMiB } from "./repl-memory.ts";
 
@@ -38,6 +44,8 @@ export interface ReplModeExtensionOptions {
 	maxMemoryMiB?: number;
 	/** Maximum characters of cell output returned inline before truncating and saving full output to a file (default 50000). */
 	maxViewChars?: number;
+	/** Maximum characters per individual line in the inline view before capping (default 4000; 0 disables). */
+	maxLineChars?: number;
 	/**
 	 * Enable persistent `$REPL_ENV` initialization, `$REPL_ENV`-first module resolution,
 	 * and package-install guidance in the prompt (default `false`).
@@ -57,6 +65,7 @@ export interface ReplModeSettings {
 	defaultTimeout?: unknown;
 	maxMemoryMiB?: unknown;
 	maxViewChars?: unknown;
+	maxLineChars?: unknown;
 	allowPackageInstall?: unknown;
 	envDir?: unknown;
 	outputDir?: unknown;
@@ -220,6 +229,18 @@ export function createReplConfig(pi: ExtensionAPI, options: ReplModeExtensionOpt
 		}
 	}
 
+	function getEffectiveMaxLineChars(): number {
+		return resolveMaxLineChars(options.maxLineChars ?? getReplModeSettings()?.maxLineChars);
+	}
+
+	function getSafeMaxLineChars(): number {
+		try {
+			return getEffectiveMaxLineChars();
+		} catch {
+			return DEFAULT_MAX_LINE_CHARS;
+		}
+	}
+
 	function getEffectiveDefaultTimeout(): number {
 		if (typeof options.defaultTimeout === "number" && Number.isFinite(options.defaultTimeout) && options.defaultTimeout > 0) {
 			return options.defaultTimeout;
@@ -267,6 +288,8 @@ export function createReplConfig(pi: ExtensionAPI, options: ReplModeExtensionOpt
 		getSafeMaxMemoryMiB,
 		getEffectiveMaxViewChars,
 		getSafeMaxViewChars,
+		getEffectiveMaxLineChars,
+		getSafeMaxLineChars,
 		getEffectiveDefaultTimeout,
 		warnInvalidModeFlag,
 		hasPendingNamespacesApi,

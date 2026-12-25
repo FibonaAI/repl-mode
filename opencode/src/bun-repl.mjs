@@ -6,17 +6,15 @@ import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { finalizeCapturedImages } from "./images.mjs";
 import {
-  collapseCarriageReturns,
+  DEFAULT_MAX_LINE_CHARS,
   DEFAULT_MAX_VIEW_CHARS,
-  formatOmittedRange,
+  formatOutputAndErrorView,
   formatTimeoutSeconds,
-  splitOutputErrorBudgets,
-  truncateMiddle,
 } from "./output-format.mjs";
 import { buildReplResetNote } from "./prompt.mjs";
 import { memoryLimitReason, resolveMaxMemoryMiB, watchReplMemory } from "./repl-memory.mjs";
 
-export { DEFAULT_MAX_VIEW_CHARS };
+export { DEFAULT_MAX_LINE_CHARS, DEFAULT_MAX_VIEW_CHARS };
 export const DEFAULT_CELL_TIMEOUT_SECONDS = 300;
 const MAX_TIMER_MS = 2_147_483_647;
 const STARTUP_TIMEOUT_MS = 15_000;
@@ -103,6 +101,14 @@ export function resolveMaxViewChars(value) {
   return value;
 }
 
+export function resolveMaxLineChars(value) {
+  if (value === undefined || value === null) return DEFAULT_MAX_LINE_CHARS;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    throw new TypeError("opencode-repl-mode maxLineChars must be a non-negative integer (0 to disable)");
+  }
+  return value;
+}
+
 function renderTextOutputs(items) {
   let out = "";
   let hasText = false;
@@ -124,49 +130,27 @@ function renderTextOutputs(items) {
   return { text: out, hasText };
 }
 
-function formatCellTextView(rawOutput, rawError, outputDir, maxViewChars) {
-  const viewOutput = collapseCarriageReturns(rawOutput);
-  const viewError = collapseCarriageReturns(rawError);
-  const { outputBudget, errorBudget, needsTruncation } = splitOutputErrorBudgets(
-    viewOutput.length,
-    viewError.length,
+function formatCellTextView(rawOutput, rawError, outputDir, maxViewChars, maxLineChars, options) {
+  return formatOutputAndErrorView(
+    rawOutput,
+    rawError,
     maxViewChars,
+    (rawToSpill) => {
+      try {
+        mkdirSync(outputDir, { recursive: true });
+        const spillPath = join(outputDir, `${randomUUID()}.txt`);
+        writeFileSync(spillPath, rawToSpill, { encoding: "utf8", mode: 0o600, flag: "wx" });
+        return { fullOutputPath: spillPath, spillSuffix: `. Full output saved to: ${spillPath}` };
+      } catch (saveErr) {
+        return {
+          fullOutputPath: undefined,
+          spillSuffix: `. Could not save full output: ${saveErr instanceof Error ? saveErr.message : String(saveErr)}`,
+        };
+      }
+    },
+    maxLineChars,
+    options,
   );
-  if (!needsTruncation) {
-    return { outputText: viewOutput, errorText: viewError, truncated: false, fullOutputPath: undefined };
-  }
-
-  const rawToSpill = rawOutput && rawError ? `${rawOutput}\n${rawError}` : (rawOutput || rawError);
-  let fullOutputPath;
-  let spillSuffix = "";
-  try {
-    mkdirSync(outputDir, { recursive: true });
-    const spillPath = join(outputDir, `${randomUUID()}.txt`);
-    writeFileSync(spillPath, rawToSpill, { encoding: "utf8", mode: 0o600, flag: "wx" });
-    fullOutputPath = spillPath;
-    spillSuffix = `. Full output saved to: ${spillPath}`;
-  } catch (saveErr) {
-    spillSuffix = `. Could not save full output: ${saveErr instanceof Error ? saveErr.message : String(saveErr)}`;
-  }
-
-  const outputText =
-    viewOutput.length > outputBudget
-      ? truncateMiddle(
-          viewOutput,
-          outputBudget,
-          (info) => `[Output truncated: ${formatOmittedRange(info)}${spillSuffix}]`,
-        ).text
-      : viewOutput;
-  const errorText =
-    viewError.length > errorBudget
-      ? truncateMiddle(
-          viewError,
-          errorBudget,
-          (info) => `[Error truncated: ${formatOmittedRange(info)}${spillSuffix}]`,
-        ).text
-      : viewError;
-
-  return { outputText, errorText, truncated: true, fullOutputPath };
 }
 
 function appendTextSection(existing, section) {
@@ -203,6 +187,7 @@ export class BunReplRuntime {
     this.childScriptPath = options.childScriptPath ? resolve(options.childScriptPath) : CHILD_SCRIPT_PATH;
     this.defaultTimeout = options.defaultTimeout === undefined ? DEFAULT_CELL_TIMEOUT_SECONDS : options.defaultTimeout;
     this.maxViewChars = resolveMaxViewChars(options.maxViewChars);
+    this.maxLineChars = resolveMaxLineChars(options.maxLineChars);
     this.cellsFile = options.cellsFile ? resolve(options.cellsFile) : undefined;
     this.onUnexpectedExit = options.onUnexpectedExit;
     this.maxMemoryMiB = resolveMaxMemoryMiB(options.maxMemoryMiB);
@@ -435,7 +420,15 @@ export class BunReplRuntime {
       const reason = memoryLimitReason(msg.rssBytes, this.maxMemoryMiB);
       if (reason) this._resetForMemory(child, reason);
       else if (active.interrupt !== undefined) active.finish({ ok: false, error: active.interrupt.preservedError });
-      else active.finish({ ok: msg.ok, error: msg.error });
+      else {
+        active.finish({
+          ok: msg.ok,
+          error: msg.error,
+          rawError: msg.rawError,
+          errorCappedLines: msg.errorCappedLines,
+          errorTruncated: msg.errorTruncated,
+        });
+      }
     }
   }
 
@@ -515,6 +508,7 @@ export class BunReplRuntime {
 
     const source = String(code ?? "");
     const maxViewChars = options.maxViewChars === undefined ? this.maxViewChars : resolveMaxViewChars(options.maxViewChars);
+    const maxLineChars = options.maxLineChars === undefined ? this.maxLineChars : resolveMaxLineChars(options.maxLineChars);
     const timeoutSeconds =
       typeof options.timeout === "number" && Number.isFinite(options.timeout) && options.timeout > 0
         ? options.timeout
@@ -599,7 +593,7 @@ export class BunReplRuntime {
         aborted: false,
         timedOut: false,
         interrupt: undefined,
-        finish: ({ ok, error, killChild, replResetReason }) => {
+        finish: ({ ok, error, rawError, errorCappedLines, errorTruncated, killChild, replResetReason }) => {
           if (active.settled) return;
           active.settled = true;
           if (timer !== undefined) clearTimeout(timer);
@@ -622,7 +616,20 @@ export class BunReplRuntime {
             errorText,
             truncated: anyTruncated,
             fullOutputPath,
-          } = formatCellTextView(rawText, !ok && error ? error : "", this.outputDir, maxViewChars);
+          } = formatCellTextView(
+            rawText,
+            !ok && error ? error : "",
+            this.outputDir,
+            maxViewChars,
+            maxLineChars,
+            !ok && error
+              ? {
+                  spillError: rawError,
+                  preCappedErrorLines: errorCappedLines,
+                  preTruncatedError: errorTruncated,
+                }
+              : undefined,
+          );
           let combinedText = outputText;
           if (finalizedImages.notes.length > 0) {
             combinedText = appendTextSection(combinedText, finalizedImages.notes.join("\n"));
@@ -724,6 +731,7 @@ export class BunReplRuntime {
           code: source,
           filename,
           hasBridge: Boolean(bridge),
+          maxLineChars: maxLineChars > 0 && maxLineChars < maxViewChars ? maxLineChars : 0,
           ...(catalogPayload ? { catalog: catalogPayload } : {}),
         });
       } catch (error) {

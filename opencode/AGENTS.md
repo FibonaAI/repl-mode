@@ -15,7 +15,7 @@ Package-specific guidance for `opencode/`. See root `AGENTS.md` for the shared c
 - `src/bun-repl.mjs` — Parent-side `BunReplRuntime`: spawn, IPC, busy guard, cancel-then-kill interrupts, memory resets, output spilling.
 - `src/bun-repl-child.mjs` — Child running `node:repl` under Bun, with the `_handleError` hook (Bun routes cell errors there without calling the eval callback) and IPC `cancel`.
 - `src/tools-proxy.mjs` — Child-side guarded `tools` / dot-namespace proxy (flat, `tools.<ns>.<name>`, unambiguous loose case/punctuation routing, `tools.search` alias) and OpenCode 2.6-aligned synchronous BM25F `search(...)` global.
-- `src/output-format.mjs` — Shared carriage-return progress-bar collapsing and 1/3-head + 2/3-tail line-boundary middle truncation used by both parent and child.
+- `src/output-format.mjs` — Shared ANSI stripping, carriage-return progress-bar collapsing, per-line length capping (with caret-window alignment), and 1/3-head + 2/3-tail line-boundary middle truncation used by both parent and child.
 - `src/images.mjs` — Image capture validation and multimodal result formatting.
 - `src/repl-memory.mjs` — Child RSS limit config and external sampler.
 - `tests/bun-repl.test.mjs` — Runtime unit tests.
@@ -32,7 +32,7 @@ Package-specific guidance for `opencode/`. See root `AGENTS.md` for the shared c
 
 ## Invariants & gotchas
 
-1. Options come only from the plugin entry's `options`; invalid `mode`, `toolProtocol`, `maxMemoryMiB`, or `maxViewChars` throw instead of falling back silently.
+1. Options come only from the plugin entry's `options`; invalid `mode`, `toolProtocol`, `maxMemoryMiB`, `maxViewChars`, or `maxLineChars` throw instead of falling back silently.
 2. `toolProtocol: "freeform"` only registers `freeform: { type: "text", field: "code" }`; OpenCode uses it only when the model's `capabilities.freeform` allows it. Do not rewrite model capabilities.
 3. Tools flagged `options.codemode` are OpenCode's execute-only tools and never stay at top level. `keepTopLevelTools` applies to `only` and `pure`.
 4. Bun ignores `breakEvalOnSigint` / `vm` `breakOnSigint` (SIGINT kills the process), so interrupts send IPC `cancel` and fall back to `SIGKILL` after a grace period; a blocked synchronous cell therefore resets the REPL.

@@ -129,6 +129,7 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 				defaultTimeout: config.getEffectiveDefaultTimeout(),
 				maxMemoryMiB: config.getEffectiveMaxMemoryMiB(),
 				maxViewChars: config.getEffectiveMaxViewChars(),
+				maxLineChars: config.getEffectiveMaxLineChars(),
 				onUnexpectedExit: handleUnexpectedExit,
 			});
 			return runtime;
@@ -249,6 +250,7 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 				}
 				const timeoutMs = Math.max(1, Math.round((rawTimeout ?? config.getEffectiveDefaultTimeout()) * 1000));
 				const maxViewChars = config.getEffectiveMaxViewChars();
+				const maxLineChars = config.getEffectiveMaxLineChars();
 
 				const currentRuntime = ensureRuntime(ctx);
 				const calls: ReplNestedCallRecord[] = [];
@@ -292,6 +294,7 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 					id: toolCallId,
 					timeoutMs,
 					maxViewChars,
+					maxLineChars,
 					signal,
 					toolBridge,
 					calls,

@@ -941,3 +941,49 @@ test("opencode-repl-mode exposes defaultTimeout, maxViewChars, and maxMemoryMiB 
     if (run) rmSync(run.env.root, { recursive: true, force: true });
   }
 });
+
+test("opencode-repl-mode honors maxLineChars option (custom limit and 0 to disable)", { skip: !OPENCODE_BIN }, async () => {
+  let runCapped;
+  let runDisabled;
+  try {
+    runCapped = await runOpenCodeWithMockServer({
+      pluginOptions: { maxLineChars: 200 },
+      scriptTurns: [
+        {
+          toolCall: {
+            name: "codemode",
+            args: { code: 'console.log("L:" + "x".repeat(700) + ":R");' },
+          },
+        },
+        { text: "capped ok" },
+      ],
+    });
+    assert.equal(runCapped.exitCode, 0, runCapped.stderr);
+    const outCapped = String(
+      runCapped.primaryRequests[1].input.find((m) => m.type === "function_call_output")?.output ?? "",
+    );
+    assert.match(outCapped, /Long lines truncated: 1 line exceeded 200 characters/);
+
+    runDisabled = await runOpenCodeWithMockServer({
+      pluginOptions: { maxLineChars: 0 },
+      scriptTurns: [
+        {
+          toolCall: {
+            name: "codemode",
+            args: { code: 'console.log("L:" + "y".repeat(5000) + ":R");' },
+          },
+        },
+        { text: "disabled ok" },
+      ],
+    });
+    assert.equal(runDisabled.exitCode, 0, runDisabled.stderr);
+    const outDisabled = String(
+      runDisabled.primaryRequests[1].input.find((m) => m.type === "function_call_output")?.output ?? "",
+    );
+    assert.ok(outDisabled.includes("L:" + "y".repeat(5000) + ":R"));
+    assert.doesNotMatch(outDisabled, /Long lines truncated:/);
+  } finally {
+    if (runCapped) rmSync(runCapped.env.root, { recursive: true, force: true });
+    if (runDisabled) rmSync(runDisabled.env.root, { recursive: true, force: true });
+  }
+});
