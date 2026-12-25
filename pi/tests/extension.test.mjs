@@ -2965,3 +2965,276 @@ test("bridge keeps ok status for tools finishing after abort and preserves abort
 	assert.equal(deliveredUsage.cost.total, 0.5);
 	assert.equal(bridge.models.usage?.cost.total, 0.75);
 });
+
+for (const mode of ["only", "pure"]) {
+	test(`replMode.mode='${mode}' hides built-in tool_search from declarations and <tools>, keeps deferred MCP + pending namespaces working via api()/tools.*, and redirects direct calls`, async (t) => {
+		const { codingAgent } = await loadPiPackages();
+		if (typeof codingAgent.createToolSearchExtension !== "function") {
+			t.skip("Pi version does not export createToolSearchExtension");
+			return;
+		}
+
+		let resolvePending;
+		const pendingReady = new Promise((r) => {
+			resolvePending = r;
+		});
+
+		let registeredPi;
+		const deferredAndModelOnlyExt = (pi) => {
+			registeredPi = pi;
+			pi.registerTool({
+				name: "mcp__vault__lookup",
+				label: "Vault Lookup",
+				description: "Lookup a secret from the deferred vault server.",
+				exposure: "deferred",
+				namespace: { name: "mcp__vault", aliases: ["vault"], description: "Deferred secrets vault" },
+				parameters: { type: "object", properties: { key: { type: "string" } }, required: ["key"] },
+				outputSchema: {
+					type: "object",
+					properties: { value: { type: "string" } },
+					required: ["value"],
+				},
+				async execute(_id, params) {
+					return {
+						content: [{ type: "text", text: `secret:${params.key}` }],
+						structuredContent: { value: `secret:${params.key}` },
+						details: {},
+					};
+				},
+			});
+			pi.registerTool({
+				name: "other_model_only",
+				label: "Other Model Only",
+				description: "Non-tool_search model-only tool that must stay declared.",
+				promptSnippet: "Run a custom model-only helper",
+				exposure: "model-only",
+				parameters: { type: "object", properties: {} },
+				async execute() {
+					return { content: [{ type: "text", text: "model-only-ok" }], details: {} };
+				},
+			});
+			if (typeof pi.registerPendingNamespace === "function") {
+				pi.registerPendingNamespace(
+					{ name: "mcp__slow_deferred", aliases: ["slow_deferred"], description: "Slow deferred server" },
+					pendingReady,
+				);
+			}
+		};
+
+		const { session, seenContexts } = await createTestSession(t, {
+			// Simulate builtin:mcp activating tool_search for a deferred MCP server
+			initialActiveToolNames: ["read", "bash", "tool_search", "other_model_only", "codemode"],
+			extensionFactories: [
+				{ name: "tool-search", factory: codingAgent.createToolSearchExtension() },
+				deferredAndModelOnlyExt,
+			],
+			settings: { replMode: { mode } },
+			steps: [
+				// Turn 1a: stray direct tool_search call while tool_search is active-but-hidden
+				{
+					content: [{ type: "toolCall", id: "call-ts-hidden", name: "tool_search", arguments: { query: "vault" } }],
+					stopReason: "toolUse",
+				},
+				// Turn 1b: discover & invoke deferred MCP tool + pending namespace inside codemode
+				{
+					content: [
+						{
+							type: "toolCall",
+							id: "call-cm-deferred",
+							name: "codemode",
+							arguments: {
+								code: [
+									"const vaultApi = await api('vault');",
+									"const searchApi = await api({ query: 'secret' });",
+									"const vaultRes = await tools.mcp.vault.lookup({ key: 'k1' });",
+									"const slowApi = await api('slow_deferred');",
+									"const slowRes = await tools.mcp.slow_deferred.ping({ msg: 'hi' });",
+									"const hasTsInAllTools = ALL_TOOLS.some((t) => t.name === 'tool_search');",
+									"let tsCallErr = null;",
+									"try { await tools.tool_search({ query: 'vault' }); } catch (e) { tsCallErr = e.message; }",
+									"console.log(JSON.stringify({ vaultApi, searchApi, vaultRes, slowApi, slowRes, hasTsInAllTools, tsCallErr }));",
+								].join("\n"),
+							},
+						},
+					],
+					stopReason: "toolUse",
+				},
+				{ content: [{ type: "text", text: "turn 1 done" }], stopReason: "stop" },
+				// Turn 2: direct tool_search call when tool_search is NOT in active tools (exercises directCallError)
+				{
+					content: [{ type: "toolCall", id: "call-ts-inactive", name: "tool_search", arguments: { query: "vault" } }],
+					stopReason: "toolUse",
+				},
+				{ content: [{ type: "text", text: "turn 2 done" }], stopReason: "stop" },
+				// Turn 3: after deactivating codemode, tool_search works again directly
+				{
+					content: [{ type: "toolCall", id: "call-ts-restored", name: "tool_search", arguments: { query: "vault" } }],
+					stopReason: "toolUse",
+				},
+				{ content: [{ type: "text", text: "turn 3 done" }], stopReason: "stop" },
+			],
+		});
+
+		// Resolve pending deferred namespace shortly after prompt starts
+		setTimeout(() => {
+			registeredPi.registerTool({
+				name: "mcp__slow_deferred__ping",
+				label: "Slow Deferred Ping",
+				description: "Ping a delayed deferred server.",
+				exposure: "deferred",
+				namespace: { name: "mcp__slow_deferred", aliases: ["slow_deferred"], description: "Slow deferred server" },
+				parameters: { type: "object", properties: { msg: { type: "string" } }, required: ["msg"] },
+				async execute(_id, params) {
+					return { content: [{ type: "text", text: `pong:${params.msg}` }], details: {} };
+				},
+			});
+			resolvePending();
+		}, 40);
+
+		await session.prompt("exercise hidden tool_search and deferred MCP", { expandPromptTemplates: false });
+
+		// 1. tool_search stays in active tools (for /tree, resume, and deactivation), while wire declarations hide it
+		assert.equal(session.getActiveToolNames().includes("tool_search"), true);
+		const declaredTurn1 = replayDeclaredTools(seenContexts[0].messages);
+		assert.deepEqual([...declaredTurn1.keys()].sort(), ["codemode", "other_model_only"]);
+
+		// 2. <tools> system prompt snippet omits tool_search, keeps codemode & other_model_only
+		const sectionsTurn1 = replayPromptSections(seenContexts[0].messages);
+		assert.doesNotMatch(sectionsTurn1.tools ?? "", /tool_search/);
+		assert.doesNotMatch(sectionsTurn1.tools ?? "", /Search for tools that are not loaded yet/);
+		assert.match(sectionsTurn1.tools ?? "", /- codemode:/);
+		assert.match(sectionsTurn1.tools ?? "", /- other_model_only:/);
+
+		// 3. <codemode> section lists deferred + pending namespaces and never includes tool_search
+		assert.match(sectionsTurn1.codemode ?? "", /mcp__vault/);
+		assert.match(sectionsTurn1.codemode ?? "", /mcp__slow_deferred \(connecting:/);
+		assert.doesNotMatch(sectionsTurn1.codemode ?? "", /tool_search/);
+
+		// 4. Stray direct tool_search call (active-but-hidden) is blocked with api() guidance and does NOT load deferred tools
+		const hiddenTsResult = session.messages.find((m) => m.role === "toolResult" && m.toolCallId === "call-ts-hidden");
+		assert.equal(hiddenTsResult.isError, true);
+		assert.match(messageText(hiddenTsResult), /await api\(\.\.\.\)/);
+		assert.match(messageText(hiddenTsResult), /codemode/);
+		assert.doesNotMatch(messageText(hiddenTsResult), /tools\.tool_search/);
+		assert.equal(session.getActiveToolNames().includes("mcp__vault__lookup"), false);
+
+		// 5. Inside codemode: api() and tools.* reach deferred + pending tools, and tool_search is NOT exposed
+		const cmResult = session.messages.find((m) => m.role === "toolResult" && m.toolCallId === "call-cm-deferred");
+		assert.equal(cmResult.isError, false);
+		const cmPayload = JSON.parse(messageText(cmResult));
+		assert.match(cmPayload.vaultApi, /mcp__vault__lookup/);
+		assert.match(cmPayload.searchApi, /mcp__vault__lookup/);
+		assert.deepEqual(cmPayload.vaultRes, { value: "secret:k1" });
+		assert.match(cmPayload.slowApi, /mcp__slow_deferred__ping/);
+		assert.equal(cmPayload.slowRes, "pong:hi");
+		assert.equal(cmPayload.hasTsInAllTools, false);
+		assert.match(cmPayload.tsCallErr ?? "", /does not exist|not a function/i);
+
+		// 6. Direct tool_search call when tool_search is inactive exercises directCallError
+		session.setActiveToolsByName(["read", "codemode"]);
+		assert.equal(session.getActiveToolNames().includes("tool_search"), false);
+		await session.prompt("try direct tool_search while inactive", { expandPromptTemplates: false });
+		const inactiveTsResult = session.messages.find(
+			(m) => m.role === "toolResult" && m.toolCallId === "call-ts-inactive",
+		);
+		assert.equal(inactiveTsResult.isError, true);
+		assert.match(messageText(inactiveTsResult), /await api\(\.\.\.\)/);
+		assert.match(messageText(inactiveTsResult), /codemode/);
+		assert.doesNotMatch(messageText(inactiveTsResult), /tools\.tool_search/);
+
+		// 7. Deactivating codemode restores tool_search in declarations, <tools>, and direct execution
+		const contextsBeforeRestore = seenContexts.length;
+		session.setActiveToolsByName(["read", "tool_search"]);
+		await session.prompt("use restored tool_search", { expandPromptTemplates: false });
+		const restoredDeclared = replayDeclaredTools(seenContexts[contextsBeforeRestore].messages);
+		assert.equal(restoredDeclared.has("tool_search"), true);
+		const restoredSections = replayPromptSections(seenContexts[contextsBeforeRestore].messages);
+		assert.match(restoredSections.tools ?? "", /- tool_search:/);
+		const restoredTsResult = session.messages.find(
+			(m) => m.role === "toolResult" && m.toolCallId === "call-ts-restored",
+		);
+		assert.equal(restoredTsResult.isError, false);
+		assert.match(messageText(restoredTsResult), /mcp__vault__lookup/);
+		assert.equal(session.getActiveToolNames().includes("mcp__vault__lookup"), true);
+	});
+}
+
+test("replMode.mode='on' keeps built-in tool_search completely unchanged alongside codemode and deferred MCP tools", async (t) => {
+	const { codingAgent } = await loadPiPackages();
+	if (typeof codingAgent.createToolSearchExtension !== "function") {
+		t.skip("Pi version does not export createToolSearchExtension");
+		return;
+	}
+
+	const deferredExt = (pi) => {
+		pi.registerTool({
+			name: "mcp__vault__lookup",
+			label: "Vault Lookup",
+			description: "Lookup a secret from the deferred vault server.",
+			exposure: "deferred",
+			namespace: { name: "mcp__vault", aliases: ["vault"], description: "Deferred secrets vault" },
+			parameters: { type: "object", properties: { key: { type: "string" } }, required: ["key"] },
+			async execute(_id, params) {
+				return { content: [{ type: "text", text: `on-secret:${params.key}` }], details: {} };
+			},
+		});
+	};
+
+	const { session, seenContexts } = await createTestSession(t, {
+		initialActiveToolNames: ["read", "tool_search", "codemode"],
+		extensionFactories: [
+			{ name: "tool-search", factory: codingAgent.createToolSearchExtension() },
+			deferredExt,
+		],
+		settings: { replMode: { mode: "on" } },
+		steps: [
+			// Direct tool_search call works in mode='on' and activates mcp__vault__lookup for the next turn
+			{
+				content: [{ type: "toolCall", id: "call-ts-on", name: "tool_search", arguments: { query: "vault" } }],
+				stopReason: "toolUse",
+			},
+			// Verify tool_search is still excluded from tools.* inside codemode while mcp__vault__lookup works
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-cm-on",
+						name: "codemode",
+						arguments: {
+							code: [
+								"const hasTs = ALL_TOOLS.some((t) => t.name === 'tool_search');",
+								"const res = await tools.mcp.vault.lookup({ key: 'k2' });",
+								"console.log(JSON.stringify({ hasTs, res }));",
+							].join("\n"),
+						},
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "on mode ok" }], stopReason: "stop" },
+		],
+	});
+
+	await session.prompt("use tool_search in mode on", { expandPromptTemplates: false });
+
+	const declaredTurn1 = replayDeclaredTools(seenContexts[0].messages);
+	assert.equal(declaredTurn1.has("tool_search"), true);
+	assert.equal(declaredTurn1.has("read"), true);
+	assert.equal(declaredTurn1.has("codemode"), true);
+	assert.equal(declaredTurn1.has("mcp__vault__lookup"), false);
+
+	const sectionsTurn1 = replayPromptSections(seenContexts[0].messages);
+	assert.match(sectionsTurn1.tools ?? "", /- tool_search:/);
+
+	const tsResult = session.messages.find((m) => m.role === "toolResult" && m.toolCallId === "call-ts-on");
+	assert.equal(tsResult.isError, false);
+	assert.match(messageText(tsResult), /mcp__vault__lookup/);
+
+	// Next model request has mcp__vault__lookup declared after tool_search loaded it
+	const declaredTurn2 = replayDeclaredTools(seenContexts[1].messages);
+	assert.equal(declaredTurn2.has("mcp__vault__lookup"), true);
+
+	const cmResult = session.messages.find((m) => m.role === "toolResult" && m.toolCallId === "call-cm-on");
+	assert.equal(cmResult.isError, false);
+	assert.deepEqual(JSON.parse(messageText(cmResult)), { hasTs: false, res: "on-secret:k2" });
+});

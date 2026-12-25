@@ -666,3 +666,94 @@ console.log(JSON.stringify({ note, calc, bashBlocked }));
 		assert.equal(imgBlocks[0].mimeType, "image/png");
 	},
 );
+
+test(
+	"real pi CLI + builtin:mcp (exposure='deferred') + builtin:tool-search: hides tool_search in pure mode and keeps it in on mode",
+	{ skip: !PI_BIN && "pi CLI binary not found on PATH" },
+	async () => {
+		const secret = "DEFERRED_CLI_SECRET_55";
+		const deferredServer = {
+			demo_vault: {
+				command: process.execPath,
+				args: [MOCK_MCP_SERVER],
+				description: "Deferred demo vault MCP server",
+				exposure: "deferred",
+				env: { MOCK_MCP_SECRET: secret },
+			},
+		};
+
+		// 1. pure mode: builtin:mcp activates tool_search, but pi-repl-mode hides it from wire tools & <tools>,
+		//    blocks stray direct tool_search calls, and keeps deferred MCP reachable via api() + tools.*
+		const pureRun = await runPiCli({
+			replMode: "pure",
+			mcpServers: deferredServer,
+			extraExtensions: ["builtin:tool-search"],
+			prompts: ["Exercise deferred MCP with tool_search hidden in pure mode"],
+			turns: [
+				{ toolCall: { name: "tool_search", args: { query: "vault" } } },
+				{
+					toolCall: {
+						name: "codemode",
+						args: {
+							code: `
+const doc = await api("demo_vault");
+const res = await tools.mcp.demo_vault.lookup_code({ key: "pure" });
+console.log(JSON.stringify({ docHasLookup: doc.includes("lookup_code"), text: res?.content?.[0]?.text }));
+`,
+						},
+					},
+				},
+				{ text: "pure deferred ok" },
+			],
+		});
+
+		assert.equal(pureRun.code, 0, `pi exited with ${pureRun.code}:\n${pureRun.stderr}`);
+		assert.deepEqual(
+			(pureRun.requests[0].tools ?? []).map((t) => t.name),
+			["codemode"],
+			"pure mode must hide tool_search even when builtin:mcp activates it for deferred servers",
+		);
+		const purePrompt = extractSystemPrompt(pureRun.requests[0]);
+		const pureToolsSection = purePrompt.match(/<tools>[\s\S]*?<\/tools>/)?.[0] ?? "";
+		assert.doesNotMatch(pureToolsSection, /tool_search/);
+		assert.match(purePrompt, /<codemode>[\s\S]*demo_vault[\s\S]*<\/codemode>/);
+		assert.doesNotMatch(purePrompt, /<mcp_servers>/);
+
+		const pureTsEnd = pureRun.events.find((e) => e.type === "tool_execution_end" && e.toolName === "tool_search");
+		assert.ok(pureTsEnd && pureTsEnd.isError === true);
+		const pureTsMsg = pureTsEnd.result.content.find((c) => c.type === "text").text;
+		assert.match(pureTsMsg, /await api\(\.\.\.\)/);
+		assert.doesNotMatch(pureTsMsg, /tools\.tool_search/);
+
+		const pureCmEnd = pureRun.events.find((e) => e.type === "tool_execution_end" && e.toolName === "codemode");
+		assert.ok(pureCmEnd && pureCmEnd.isError === false);
+		const pureOut = JSON.parse(pureCmEnd.result.content.find((c) => c.type === "text").text);
+		assert.deepEqual(pureOut, { docHasLookup: true, text: `${secret}:pure` });
+
+		// 2. on mode: tool_search stays declared, in <tools>, and directly loads the deferred MCP tool
+		const onRun = await runPiCli({
+			replMode: "on",
+			mcpServers: deferredServer,
+			extraExtensions: ["builtin:tool-search"],
+			prompts: ["Exercise deferred MCP with tool_search enabled in on mode"],
+			turns: [
+				{ toolCall: { name: "tool_search", args: { query: "vault" } } },
+				{ text: "on deferred ok" },
+			],
+		});
+
+		assert.equal(onRun.code, 0, `pi exited with ${onRun.code}:\n${onRun.stderr}`);
+		const onTurn1Tools = (onRun.requests[0].tools ?? []).map((t) => t.name);
+		assert.ok(onTurn1Tools.includes("tool_search"), "on mode must keep tool_search declared");
+		assert.ok(onTurn1Tools.includes("codemode"));
+		const onPrompt = extractSystemPrompt(onRun.requests[0]);
+		const onToolsSection = onPrompt.match(/<tools>[\s\S]*?<\/tools>/)?.[0] ?? "";
+		assert.match(onToolsSection, /- tool_search:/);
+
+		const onTsEnd = onRun.events.find((e) => e.type === "tool_execution_end" && e.toolName === "tool_search");
+		assert.ok(onTsEnd && onTsEnd.isError === false);
+		assert.match(onTsEnd.result.content.find((c) => c.type === "text").text, /mcp__demo_vault__lookup_code/);
+		const onTurn2Tools = (onRun.requests[1].tools ?? []).map((t) => t.name);
+		assert.ok(onTurn2Tools.includes("mcp__demo_vault__lookup_code"));
+	},
+);

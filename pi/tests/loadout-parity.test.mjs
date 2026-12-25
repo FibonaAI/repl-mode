@@ -19,7 +19,10 @@ import {
 	createReplCodemodeSection,
 	getReplDirectCallError,
 	getScriptReach,
+	isExposedReplTool,
 	prepareReplLoadout,
+	TOOL_SEARCH_DIRECT_CALL_ERROR,
+	TOOL_SEARCH_TOOL_NAME,
 } from "../src/loadout.ts";
 
 // `src/vendor/pi-codemode/` holds Pi’s discovery modules, model globals, and `processImage`. This test fails when
@@ -173,6 +176,11 @@ test("prepareReplLoadout falls back to embedding catalog in codemode.description
 		description: "Lookup secret.",
 		parameters: { type: "object", properties: { key: { type: "string" } }, required: ["key"] },
 	};
+	const toolSearchTool = {
+		name: TOOL_SEARCH_TOOL_NAME,
+		description: "Search for deferred tools.",
+		parameters: { type: "object", properties: { query: { type: "string" } }, required: ["query"] },
+	};
 	const codemodeTool = {
 		name: "codemode",
 		description: "placeholder",
@@ -184,6 +192,7 @@ test("prepareReplLoadout falls back to embedding catalog in codemode.description
 		["custom_note", "direct"],
 		["helper_tool", "codemode"],
 		["mcp__vault__lookup", "deferred"],
+		[TOOL_SEARCH_TOOL_NAME, "model-only"],
 		["codemode", "model-only"],
 	]);
 	const namespaces = new Map([
@@ -192,7 +201,7 @@ test("prepareReplLoadout falls back to embedding catalog in codemode.description
 	const guidelines = new Map([["helper_tool", ["Keep queries short."]]]);
 
 	const loadout = {
-		declared: [readTool, customDirect, codemodeTool],
+		declared: [readTool, customDirect, toolSearchTool, codemodeTool],
 		callable: [readTool, customDirect, cmHelper, deferredMcp, codemodeTool],
 		getExposure: (name) => exposures.get(name) ?? "direct",
 		getNamespace: (name) => namespaces.get(name),
@@ -210,26 +219,31 @@ test("prepareReplLoadout falls back to embedding catalog in codemode.description
 	assert.doesNotMatch(onChanges.descriptions.codemode ?? "", /### `read`/);
 	assert.doesNotMatch(onChanges.descriptions.codemode ?? "", /mcp__vault__lookup/);
 
-	// mode='only': hides direct declared tools and inlines them into fallback codemode.description
+	assert.equal(onChanges.descriptions[TOOL_SEARCH_TOOL_NAME], undefined);
+	assert.doesNotMatch(onChanges.descriptions.codemode ?? "", /tool_search/);
+
+	// mode='only': hides direct declared tools and tool_search; inlines direct tools into fallback codemode.description
 	const onlyChanges = prepareReplLoadout(loadout, {
 		mode: "only",
 		usePromptSection: false,
 		inlineBudget: 0,
 		freeform: true,
 	});
-	assert.deepEqual(onlyChanges.hiddenDeclarations?.sort(), ["custom_note", "read"]);
+	assert.deepEqual(onlyChanges.hiddenDeclarations?.sort(), ["custom_note", "read", TOOL_SEARCH_TOOL_NAME]);
 	assert.ok((onlyChanges.descriptions.codemode ?? "").startsWith(buildFreeformInputDescription()));
 	assert.match(onlyChanges.descriptions.codemode ?? "", /### `read`/);
 	assert.match(onlyChanges.descriptions.codemode ?? "", /### `custom_note`/);
 	assert.match(onlyChanges.descriptions.codemode ?? "", /Tools scripts can call: helper_tool/);
 	assert.match(onlyChanges.descriptions.codemode ?? "", /- vault: Secrets vault/);
+	assert.doesNotMatch(onlyChanges.descriptions.codemode ?? "", /tool_search/);
 
-	// mode='pure': hides direct tools (including excluded read), omits read from fallback catalog, keeps custom_note & vault
+	// mode='pure': hides direct tools (including excluded read) and tool_search, omits read from fallback catalog
 	const pureChanges = prepareReplLoadout(loadout, { mode: "pure", usePromptSection: false, inlineBudget: 0 });
-	assert.deepEqual(pureChanges.hiddenDeclarations?.sort(), ["custom_note", "read"]);
+	assert.deepEqual(pureChanges.hiddenDeclarations?.sort(), ["custom_note", "read", TOOL_SEARCH_TOOL_NAME]);
 	assert.doesNotMatch(pureChanges.descriptions.codemode ?? "", /### `read`/);
 	assert.match(pureChanges.descriptions.codemode ?? "", /### `custom_note`/);
 	assert.match(pureChanges.descriptions.codemode ?? "", /- vault: Secrets vault/);
+	assert.doesNotMatch(pureChanges.descriptions.codemode ?? "", /tool_search/);
 });
 
 test(
@@ -280,5 +294,17 @@ test(
 		assert.equal(getReplDirectCallError("bash", loadout, "pure"), undefined);
 		assert.equal(getReplDirectCallError("codemode", loadout, "pure"), undefined);
 		assert.equal(getReplDirectCallError("unknown_tool", loadout, "pure"), undefined);
+
+		// tool_search: unchanged in mode='on', redirected to await api(...) in only/pure (never tools.tool_search)
+		assert.equal(getReplDirectCallError(TOOL_SEARCH_TOOL_NAME, loadout, "on"), undefined);
+		for (const mode of ["only", "pure"]) {
+			const msg = getReplDirectCallError(TOOL_SEARCH_TOOL_NAME, loadout, mode);
+			assert.equal(msg, TOOL_SEARCH_DIRECT_CALL_ERROR);
+			assert.match(msg, /await api(...)/);
+			assert.doesNotMatch(msg, /tools.tool_search/);
+		}
+		for (const mode of ["on", "only", "pure"]) {
+			assert.equal(isExposedReplTool(TOOL_SEARCH_TOOL_NAME, mode), false);
+		}
 	},
 );
