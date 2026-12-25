@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
@@ -3707,4 +3707,56 @@ test("pi-repl-mode cleans stale sibling output dirs on session_start while prese
 	});
 	await new Promise((r) => setTimeout(r, 100));
 	assert.equal(existsSync(customSibling), true, "custom outputDir must not delete sibling dirs");
+});
+
+test("pi-repl-mode respects cross-process output leases and releases its own lease on session_shutdown", async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "pi-repl-ext-lease-"));
+	const agentDir = join(root, "agent");
+	const cwd = join(root, "workspace");
+	mkdirSync(agentDir, { recursive: true });
+	mkdirSync(cwd, { recursive: true });
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+
+	const outputsRoot = join(agentDir, "pi-repl-mode", "outputs");
+	const otherActiveDir = join(outputsRoot, "other-process-session");
+	mkdirSync(otherActiveDir, { recursive: true });
+	writeFileSync(join(otherActiveDir, "spill.txt"), "still-in-use");
+	const tenDaysAgo = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
+	utimesSync(otherActiveDir, tenDaysAgo, tenDaysAgo);
+
+	const leasesDir = join(outputsRoot, ".active");
+	mkdirSync(leasesDir, { recursive: true });
+	writeFileSync(join(leasesDir, `${process.pid}-99999.json`), JSON.stringify({ pid: process.pid, dirs: [otherActiveDir] }));
+
+	const { session } = await createTestSession(t, {
+		agentDir,
+		cwd,
+		settings: { replMode: { mode: "pure", maxViewChars: 200 } },
+		steps: [
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-lease-1",
+						name: "codemode",
+						arguments: { code: 'console.log("x".repeat(400));' },
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "done" }], stopReason: "stop" },
+		],
+	});
+
+	await session.prompt("trigger repl spill", { expandPromptTemplates: false });
+	await new Promise((r) => setTimeout(r, 100));
+	assert.equal(existsSync(otherActiveDir), true, "other live process's leased output dir must not be deleted");
+
+	// This session should have written its own lease file in .active/ (in addition to our synthetic one).
+	const beforeShutdownLeases = readdirSync(leasesDir).filter((f) => f.endsWith(".json"));
+	assert.ok(beforeShutdownLeases.length >= 2, `expected extension lease file in ${leasesDir}, got ${beforeShutdownLeases}`);
+
+	await session.extensionRunner.emit({ type: "session_shutdown", reason: "exit" });
+	const afterShutdownLeases = readdirSync(leasesDir).filter((f) => f.endsWith(".json"));
+	assert.deepEqual(afterShutdownLeases, [`${process.pid}-99999.json`]);
 });

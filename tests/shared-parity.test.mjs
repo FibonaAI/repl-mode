@@ -1,7 +1,8 @@
 // Cross-package parity & unit tests for shared Pi and OpenCode (.ts) modules.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { getSharedTargets, listSharedModules } from "../scripts/sync-shared.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -448,5 +449,76 @@ test("shared output-cleanup: TTL expiry, size-cap LRU, active session + saved im
 		assert.equal(existsSync(t2), true, pkg);
 		assert.equal((await cleanup.scheduleOutputCleanup(throttleRoot, { ttlMs: 7 * DAY_MS, minIntervalMs: 60_000, now: now + 60_001 })).deletedDirs, 1, pkg);
 		assert.equal(existsSync(t2), false, pkg);
+	}
+});
+
+test("shared output-cleanup: cross-process active leases protect live siblings and prune dead process leases", async (t) => {
+	const base = mkdtempSync(join(tmpdir(), "repl-cleanup-lease-"));
+	t.after(() => rmSync(base, { recursive: true, force: true }));
+
+	for (const [pkg, cleanup] of [["pi", piCleanup], ["opencode", ocCleanup]]) {
+		const root = join(base, pkg, "outputs");
+		const now = Date.now();
+		const otherProcDir = makeSessionDir(root, "sess-other-proc", { sizeBytes: 4000, ageMs: 10 * DAY_MS, now });
+		const staleDir = makeSessionDir(root, "sess-stale", { sizeBytes: 2000, ageMs: 10 * DAY_MS, now });
+
+		// Spawn a real live helper process that claims otherProcDir via a lease file.
+		const holder = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { stdio: "ignore" });
+		t.after(() => {
+			try { holder.kill("SIGKILL"); } catch {}
+		});
+		assert.ok(holder.pid && cleanup.isPidAlive(holder.pid), pkg);
+
+		const leasesDir = join(root, cleanup.ACTIVE_LEASES_DIR_NAME);
+		mkdirSync(leasesDir, { recursive: true });
+		const liveLeaseFile = join(leasesDir, `${holder.pid}-1.json`);
+		writeFileSync(liveLeaseFile, JSON.stringify({ pid: holder.pid, dirs: [otherProcDir] }));
+
+		// Even with ttlMs exceeded and maxBytes smaller than otherProcDir, the live lease must protect it.
+		const resLive = await cleanup.cleanupOutputDirs(root, { ttlMs: 7 * DAY_MS, maxBytes: 1000, now });
+		assert.equal(resLive.errors, 0, pkg);
+		assert.equal(resLive.scannedDirs, 2, `${pkg}: .active dir must not be counted as a session dir`);
+		assert.equal(resLive.deletedDirs, 1, pkg);
+		assert.equal(existsSync(staleDir), false, pkg);
+		assert.equal(existsSync(otherProcDir), true, `${pkg}: live process lease must protect directory`);
+		assert.equal(existsSync(liveLeaseFile), true, pkg);
+
+		// Simulate SIGKILL crash leaving the lease file behind.
+		await new Promise((resolveExit) => {
+			holder.once("exit", resolveExit);
+			holder.kill("SIGKILL");
+		});
+		assert.equal(cleanup.isPidAlive(holder.pid), false, pkg);
+
+		// Next cleanup must prune the now-unowned directory and remove the orphaned lease file.
+		const resAfterCrash = await cleanup.cleanupOutputDirs(root, { ttlMs: 7 * DAY_MS, maxBytes: 1000, now });
+		assert.equal(resAfterCrash.errors, 0, pkg);
+		assert.equal(resAfterCrash.deletedDirs, 1, pkg);
+		assert.equal(existsSync(otherProcDir), false, pkg);
+		assert.equal(existsSync(liveLeaseFile), false, `${pkg}: orphaned lease file must be cleaned up`);
+
+		// createOutputDirLease: lazy when root missing (createIfMissing=false), creates when true, cleans up on release().
+		const freshRoot = join(base, pkg, "fresh-outputs");
+		const lease = cleanup.createOutputDirLease(freshRoot);
+		t.after(() => lease.release());
+		const freshSession = join(freshRoot, "sess-1");
+		lease.update([freshSession], { createIfMissing: false });
+		assert.equal(existsSync(freshRoot), false, `${pkg}: should not create missing root eagerly`);
+
+		lease.update([freshSession], { createIfMissing: true });
+		assert.equal(existsSync(lease.leasePath), true, pkg);
+		const leaseData = JSON.parse(readFileSync(lease.leasePath, "utf8"));
+		assert.equal(leaseData.pid, process.pid, pkg);
+		assert.equal(leaseData.dirs.length, 1, pkg);
+
+		// External custom directory must be ignored by lease.update().
+		lease.update([join(base, pkg, "outside-custom-dir")], { createIfMissing: true });
+		assert.equal(existsSync(lease.leasePath), false, pkg);
+
+		lease.update([freshSession], { createIfMissing: true });
+		assert.equal(existsSync(lease.leasePath), true, pkg);
+		lease.release();
+		assert.equal(existsSync(lease.leasePath), false, pkg);
+		assert.equal(readdirSync(join(freshRoot, cleanup.ACTIVE_LEASES_DIR_NAME)).length, 0, pkg);
 	}
 });

@@ -2,6 +2,7 @@ import { statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { NodeReplRuntime } from "./node-repl.ts";
+import type { OutputDirLease } from "./output-cleanup.ts";
 import { CODEMODE_TOOL_NAME, REPL_RESET_MESSAGE_TYPE } from "./prompt.ts";
 
 const RELOAD_HANDOFF_KEY = Symbol.for("pi-repl-mode.reload-handoff");
@@ -27,6 +28,7 @@ export interface ReloadHandoffEntry {
 	envDir: string | undefined;
 	outputDir: string;
 	defaultTimeout: number;
+	outputLease?: OutputDirLease;
 	fingerprint: string;
 	timer: ReturnType<typeof setTimeout>;
 }
@@ -67,14 +69,16 @@ export function storeReloadHandoff(
 		runtime: NodeReplRuntime;
 		cwd: string;
 		defaultTimeout: number;
+		outputLease?: OutputDirLease;
 	},
 ): void {
 	const map = getReloadHandoffMap();
-	const { runtime, cwd, defaultTimeout } = params;
+	const { runtime, cwd, defaultTimeout, outputLease } = params;
 	const timer = setTimeout(() => {
 		const pending = map.get(sessionId);
 		if (pending?.runtime === runtime) {
 			map.delete(sessionId);
+			outputLease?.release();
 			runtime.close();
 		}
 	}, RELOAD_HANDOFF_TTL_MS);
@@ -86,6 +90,7 @@ export function storeReloadHandoff(
 		envDir: runtime.envDir,
 		outputDir: runtime.outputDir,
 		defaultTimeout,
+		outputLease,
 		fingerprint: getRuntimeFingerprint(),
 		timer,
 	});

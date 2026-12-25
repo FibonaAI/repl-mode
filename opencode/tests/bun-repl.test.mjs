@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1708,4 +1708,55 @@ test("createReplModePlugin runs async cleanup on context hook for managed root, 
   customHooks.get("context")({ sessionID: "ses_custom", system: [], messages: [], tools: {} });
   await new Promise((r) => setTimeout(r, 80));
   assert.equal(existsSync(customSibling), true, "custom outputDir must not touch sibling directories");
+});
+
+test("createReplModePlugin respects cross-process output leases and releases its lease on teardown", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "oc-plugin-lease-"));
+  const xdgData = join(root, "xdg-data");
+  mkdirSync(xdgData, { recursive: true });
+  const prevXdg = process.env.XDG_DATA_HOME;
+  process.env.XDG_DATA_HOME = xdgData;
+  t.after(() => {
+    if (prevXdg === undefined) delete process.env.XDG_DATA_HOME;
+    else process.env.XDG_DATA_HOME = prevXdg;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const outputsRoot = getDefaultReplOutputsRoot();
+  resetOutputCleanupThrottle(outputsRoot);
+  const tenDaysAgo = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
+  const otherProcDir = join(outputsRoot, "ses_other_proc");
+  const staleDir = join(outputsRoot, "ses_stale");
+  for (const dir of [otherProcDir, staleDir]) {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "spill.txt"), "data");
+    utimesSync(dir, tenDaysAgo, tenDaysAgo);
+  }
+  const leasesDir = join(outputsRoot, ".active");
+  mkdirSync(leasesDir, { recursive: true });
+  const foreignLease = join(leasesDir, `${process.pid}-99999.json`);
+  writeFileSync(foreignLease, JSON.stringify({ pid: process.pid, dirs: [otherProcDir] }));
+
+  const hooks = new Map();
+  const teardown = await createReplModePlugin().setup({
+    location: { directory: root },
+    options: {},
+    tool: { async transform(fn) { fn({ list: () => [], remove() {}, add() {} }); } },
+    session: { async hook(name, fn) { hooks.set(name, fn); } },
+  });
+
+  hooks.get("context")({ sessionID: "ses_current", system: [], messages: [], tools: {} });
+  const deadline = Date.now() + 3000;
+  while (existsSync(staleDir) && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.equal(existsSync(staleDir), false, "unleased stale sibling should be deleted");
+  assert.equal(existsSync(otherProcDir), true, "sibling leased by another live process must be preserved");
+
+  const leasesBeforeTeardown = readdirSync(leasesDir).filter((f) => f.endsWith(".json"));
+  assert.ok(leasesBeforeTeardown.length >= 2, `expected plugin lease file, got ${leasesBeforeTeardown}`);
+
+  await teardown?.();
+  const leasesAfterTeardown = readdirSync(leasesDir).filter((f) => f.endsWith(".json"));
+  assert.deepEqual(leasesAfterTeardown, [`${process.pid}-99999.json`]);
 });

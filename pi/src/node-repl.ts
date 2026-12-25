@@ -7,10 +7,10 @@ import {
 	watchReplMemory,
 	type MemoryWarningInfo,
 } from "./repl-memory.ts";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { dirname, join, resolve, sep } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type { ImageContent, TextContent, Usage } from "@earendil-works/pi-ai";
 import type { DiscoveryGlobal, ReplNestedCallRecord, ReplToolBridge } from "./bridge.ts";
 import {
@@ -36,6 +36,58 @@ const MAX_STDERR_TAIL_BYTES = 4096;
 const INTERRUPT_IPC_GRACE_MS = 150;
 const INTERRUPT_SIGINT_GRACE_MS = 1000;
 const CHILD_SCRIPT_PATH = fileURLToPath(new URL("./node-repl-child.ts", import.meta.url));
+const NODE_MODULES_SEGMENT_RE = /(?:^|[\\/])node_modules(?:[\\/]|$)/;
+
+/**
+ * Node.js blocks built-in TypeScript stripping for files located under `node_modules/`
+ * (`ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`). When `pi-repl-mode` is installed via npm,
+ * preload a scoped `registerHooks` loader limited strictly to the package's own `src/` directory.
+ */
+function buildNodeModulesTsLoaderImportUrl(scriptPath: string): string | undefined {
+	if (!scriptPath.endsWith(".ts")) return undefined;
+	let realPath = scriptPath;
+	try {
+		realPath = realpathSync(scriptPath);
+	} catch {
+		/* Caller checks script existence; fall back to lexical path. */
+	}
+	if (!NODE_MODULES_SEGMENT_RE.test(scriptPath) && !NODE_MODULES_SEGMENT_RE.test(realPath)) {
+		return undefined;
+	}
+	const isWin = process.platform === "win32";
+	const normalizeUrlPrefix = (dirPath: string): string => {
+		const url = pathToFileURL(dirPath.endsWith(sep) ? dirPath : `${dirPath}${sep}`).href;
+		return isWin ? url.toLowerCase() : url;
+	};
+	const roots = [...new Set([normalizeUrlPrefix(dirname(scriptPath)), normalizeUrlPrefix(dirname(realPath))])];
+	const loaderSource = [
+		'import { readFileSync } from "node:fs";',
+		'import { registerHooks, stripTypeScriptTypes } from "node:module";',
+		'import { fileURLToPath } from "node:url";',
+		`const roots = ${JSON.stringify(roots)};`,
+		`const isWin = ${JSON.stringify(isWin)};`,
+		"const origEmitWarning = process.emitWarning;",
+		"registerHooks({",
+		"  load(url, context, nextLoad) {",
+		"    const cmp = isWin ? url.toLowerCase() : url;",
+		'    if (cmp.endsWith(".ts") && roots.some((r) => cmp.startsWith(r))) {',
+		'      const source = readFileSync(fileURLToPath(url), "utf8");',
+		"      process.emitWarning = function (warning, ...rest) {",
+		'        if (typeof warning === "string" && warning.includes("stripTypeScriptTypes")) return;',
+		"        return origEmitWarning.call(this, warning, ...rest);",
+		"      };",
+		"      try {",
+		'        return { format: "module", shortCircuit: true, source: stripTypeScriptTypes(source, { mode: "strip", sourceUrl: url }) };',
+		"      } finally {",
+		"        process.emitWarning = origEmitWarning;",
+		"      }",
+		"    }",
+		"    return nextLoad(url, context);",
+		"  },",
+		"});",
+	].join("\n");
+	return `data:text/javascript;base64,${Buffer.from(loaderSource, "utf8").toString("base64")}`;
+}
 
 function missingChildScriptMessage(scriptPath: string): string {
 	return `Cannot start the Node.js REPL because the extension's REPL script is no longer present at ${scriptPath} (the package was likely upgraded, moved, or uninstalled while this Pi session was running). Do not retry \`codemode\`; reload extensions with \`/reload\` or restart Pi to restore it.`;
@@ -334,7 +386,12 @@ export class NodeReplRuntime {
 	private _ensureChild(): ChildProcess {
 		if (this.closed) throw new Error("Node REPL runtime is closed");
 		if (this._hasLiveChild()) return this._child!;
-		const childArgs = this.envDir ? [this._childScriptPath, this.envDir] : [this._childScriptPath];
+		const loaderImportUrl = buildNodeModulesTsLoaderImportUrl(this._childScriptPath);
+		const childArgs = [
+			...(loaderImportUrl ? ["--import", loaderImportUrl] : []),
+			this._childScriptPath,
+			...(this.envDir ? [this.envDir] : []),
+		];
 		const childEnv: NodeJS.ProcessEnv = { ...process.env };
 		if (this.envDir) {
 			childEnv.REPL_ENV = this.envDir;

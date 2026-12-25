@@ -37,7 +37,7 @@ import {
 	TOOL_SEARCH_TOOL_NAME,
 } from "./loadout.ts";
 import { NodeReplRuntime } from "./node-repl.ts";
-import { scheduleOutputCleanup } from "./output-cleanup.ts";
+import { createOutputDirLease, type OutputDirLease, scheduleOutputCleanup } from "./output-cleanup.ts";
 import {
 	buildCodemodeDescription,
 	buildModelReference,
@@ -94,6 +94,7 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 		let runtime: NodeReplRuntime | undefined;
 		let runtimeCwd: string | undefined;
 		let activeOutputDir: string | undefined;
+		let outputLease: OutputDirLease | undefined;
 		let idleExitNoticePending = false;
 		let pendingResetReason: string | undefined = "new Pi process started";
 		let pendingMemoryWarning: MemoryWarningInfo | undefined;
@@ -101,14 +102,33 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 		let listedDirectTools: Set<string> | undefined;
 		let supportsPromptSections: boolean | undefined;
 
-		function triggerOutputsCleanup(outputDir?: string): void {
+		function releaseOutputLease(): void {
+			outputLease?.release();
+			outputLease = undefined;
+		}
+
+		function syncOutputLease(outputsRoot: string, preserveDirs: readonly string[], createIfMissing: boolean): void {
+			const resolvedRoot = resolve(outputsRoot);
+			if (outputLease && outputLease.rootDir !== resolvedRoot) {
+				outputLease.release();
+				outputLease = undefined;
+			}
+			if (!outputLease) outputLease = createOutputDirLease(resolvedRoot);
+			outputLease.update(preserveDirs, { createIfMissing });
+		}
+
+		function triggerOutputsCleanup(outputDir?: string, createLeaseIfMissing = false): void {
 			const outputsRoot = config.resolveManagedOutputsRoot();
-			if (!outputsRoot) return;
+			if (!outputsRoot) {
+				releaseOutputLease();
+				return;
+			}
 			const preserveDirs: string[] = [];
 			if (outputDir) preserveDirs.push(outputDir);
 			if (activeOutputDir) preserveDirs.push(activeOutputDir);
 			if (runtime && !runtime.closed) preserveDirs.push(runtime.outputDir);
 			if (preserveDirs.length === 0) return;
+			syncOutputLease(outputsRoot, preserveDirs, createLeaseIfMissing);
 			void scheduleOutputCleanup(outputsRoot, { preserveDirs });
 		}
 
@@ -155,9 +175,9 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 				maxViewChars: config.getEffectiveMaxViewChars(),
 				maxLineChars: config.getEffectiveMaxLineChars(),
 				onUnexpectedExit: handleUnexpectedExit,
-				onOutputWritten: () => triggerOutputsCleanup(outputDir),
+				onOutputWritten: () => triggerOutputsCleanup(outputDir, true),
 			});
-			triggerOutputsCleanup(outputDir);
+			triggerOutputsCleanup(outputDir, true);
 			return runtime;
 		}
 
@@ -399,11 +419,14 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 					runtime = handoff.runtime;
 					runtimeCwd = targetCwd;
 					runtime.setOnUnexpectedExit(handleUnexpectedExit);
-					runtime.setOnOutputWritten(() => triggerOutputsCleanup(outputDir));
+					runtime.setOnOutputWritten(() => triggerOutputsCleanup(outputDir, true));
+					triggerOutputsCleanup(outputDir, true);
+					handoff.outputLease?.release();
 					pendingResetReason = undefined;
 					resetNoticeSentForCurrentState = false;
 					return;
 				}
+				handoff.outputLease?.release();
 				handoff.runtime.close();
 			}
 
@@ -512,7 +535,9 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 		pi.on("session_shutdown", (event, ctx) => {
 			pendingMemoryWarning = undefined;
 			const sessionId = resolveSessionId(ctx);
-			takeReloadHandoff(sessionId)?.runtime.close();
+			const staleHandoff = takeReloadHandoff(sessionId);
+			staleHandoff?.outputLease?.release();
+			staleHandoff?.runtime.close();
 
 			if (
 				event.reason === "reload" &&
@@ -523,8 +548,10 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 			) {
 				const handedOff = runtime;
 				const handedOffCwd = runtimeCwd ?? resolve(ctx.cwd || process.cwd());
+				const handedOffLease = outputLease;
 				runtime = undefined;
 				runtimeCwd = undefined;
+				outputLease = undefined;
 				handedOff.setOnUnexpectedExit(undefined);
 				handedOff.setOnOutputWritten(undefined);
 
@@ -532,9 +559,11 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 					runtime: handedOff,
 					cwd: handedOffCwd,
 					defaultTimeout: config.getEffectiveDefaultTimeout(),
+					outputLease: handedOffLease,
 				});
 			} else {
 				closeRuntime();
+				releaseOutputLease();
 			}
 			config.clearAppliedReplEnv();
 		});

@@ -13,7 +13,7 @@ import {
   resolveMaxLineChars,
   resolveMaxViewChars,
 } from "./bun-repl.ts";
-import { scheduleOutputCleanup } from "./output-cleanup.ts";
+import { createOutputDirLease, type OutputDirLease, scheduleOutputCleanup } from "./output-cleanup.ts";
 import {
   buildCodemodeDescription,
   buildReplMemoryWarningNotice,
@@ -301,6 +301,7 @@ export function createReplModePlugin(defaultOptions: ReplModePluginOptions = {})
       const catalogsByTag = new Map();
       const catalogNamespaceDescriptions = new WeakMap();
       const sessions = new Map();
+      let outputLease: OutputDirLease | undefined;
       let latestCatalog = null;
       let latestNamespaceDescriptions = new Map();
 
@@ -333,8 +334,9 @@ export function createReplModePlugin(defaultOptions: ReplModePluginOptions = {})
         return state;
       }
 
-      function triggerOutputsCleanup(currentSessionId) {
+      function triggerOutputsCleanup(currentSessionId, createLeaseIfMissing = false) {
         if (opts.outputDir) return;
+        const outputsRoot = getDefaultReplOutputsRoot();
         const preserveDirs = new Set<string>();
         if (currentSessionId !== undefined && currentSessionId !== null) {
           preserveDirs.add(getDefaultReplOutputDir(String(currentSessionId || "default")));
@@ -343,7 +345,14 @@ export function createReplModePlugin(defaultOptions: ReplModePluginOptions = {})
           preserveDirs.add(state.runtime?.outputDir ?? getDefaultReplOutputDir(key));
         }
         if (preserveDirs.size === 0) return;
-        void scheduleOutputCleanup(getDefaultReplOutputsRoot(), { preserveDirs });
+        const resolvedRoot = resolve(outputsRoot);
+        if (outputLease && outputLease.rootDir !== resolvedRoot) {
+          outputLease.release();
+          outputLease = undefined;
+        }
+        if (!outputLease) outputLease = createOutputDirLease(resolvedRoot);
+        outputLease.update(preserveDirs, { createIfMissing: createLeaseIfMissing });
+        void scheduleOutputCleanup(outputsRoot, { preserveDirs });
       }
 
       function ensureSessionRuntime(sessionId) {
@@ -367,10 +376,10 @@ export function createReplModePlugin(defaultOptions: ReplModePluginOptions = {})
               state.pendingMemoryWarning = undefined;
             },
             onOutputWritten() {
-              triggerOutputsCleanup(key);
+              triggerOutputsCleanup(key, true);
             },
           });
-          triggerOutputsCleanup(key);
+          triggerOutputsCleanup(key, true);
         }
         return { state, runtime: state.runtime };
       }
@@ -675,6 +684,8 @@ export function createReplModePlugin(defaultOptions: ReplModePluginOptions = {})
         }
         sessions.clear();
         await Promise.allSettled(runtimes);
+        outputLease?.release();
+        outputLease = undefined;
       };
     },
   };
