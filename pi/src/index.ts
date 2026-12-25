@@ -309,6 +309,9 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 				} else if (!result.details?.busy && currentRuntime.hasExecuted) {
 					pendingResetReason = undefined;
 					resetNoticeSentForCurrentState = false;
+				} else if (!result.details?.busy) {
+					pendingResetReason = undefined;
+					resetNoticeSentForCurrentState = true;
 				}
 
 				return result;

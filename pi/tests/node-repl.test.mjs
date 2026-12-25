@@ -781,3 +781,26 @@ test("Node REPL collapses bare CR progress frames, preserves CRLF & raw spill, a
 	const defaultRules = buildReplPromptGuidelines().join("\n");
 	assert.match(defaultRules, new RegExp(`${DEFAULT_MAX_MEMORY_MIB} MiB`));
 });
+
+test("Node REPL fails fast without spawning when child script is missing on disk", async (t) => {
+	const unexpectedExits = [];
+	const missingPath = join(tmpdir(), "pi-repl-missing-dir-does-not-exist", "node-repl-child.mjs");
+	const { runtime } = createRuntime(t, {
+		childScriptPath: missingPath,
+		onUnexpectedExit: (reason) => unexpectedExits.push(reason),
+	});
+
+	const res = await runtime.execute("console.log('ping')");
+	assert.equal(res.isError, true);
+	assert.equal(runtime.childPid, undefined);
+	assert.equal(runtime.hasExecuted, false);
+	assert.deepEqual(unexpectedExits, []);
+	assert.equal(res.details.replReset, undefined);
+	assert.equal(res.details.replResetReason, undefined);
+	const text = resultText(res);
+	assert.equal(res.details.error, text);
+	assert.ok(text.includes(missingPath));
+	assert.match(text, /Do not retry `codemode`/);
+	assert.match(text, /\/reload/);
+	assert.doesNotMatch(text, /REPL child process exited|Cannot find module|\[REPL state reset:|at NodeReplRuntime/);
+});

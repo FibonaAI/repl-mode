@@ -1189,3 +1189,33 @@ test("BunReplRuntime collapses bare CR progress frames, preserves CRLF & raw spi
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("BunReplRuntime fails fast without spawning when child script is missing on disk", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oc-repl-missing-script-"));
+  const missingPath = join(dir, "removed-pkg", "bun-repl-child.mjs");
+  const unexpectedExits = [];
+  const runtime = new BunReplRuntime({
+    cwd: dir,
+    bunBin: join(dir, "nonexistent-bun-binary"),
+    outputDir: join(dir, "out"),
+    childScriptPath: missingPath,
+    onUnexpectedExit: (reason) => unexpectedExits.push(reason),
+  });
+  try {
+    const res = await runtime.execute("console.log('ping')");
+    assert.equal(res.isError, true);
+    assert.equal(runtime.isRunning, false);
+    assert.equal(runtime.isBusy, false);
+    assert.deepEqual(unexpectedExits, []);
+    assert.equal(res.details.replReset, undefined);
+    assert.equal(res.details.replResetReason, undefined);
+    assert.equal(res.details.error, res.content);
+    assert.ok(res.content.includes(missingPath));
+    assert.match(res.content, /Do not retry `codemode`/);
+    assert.match(res.content, /restart OpenCode/i);
+    assert.doesNotMatch(res.content, /Failed to spawn|exited before becoming ready|\[REPL state reset:/);
+  } finally {
+    await runtime.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
