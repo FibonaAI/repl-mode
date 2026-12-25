@@ -9,9 +9,15 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import repl from "node:repl";
 import { PassThrough } from "node:stream";
-import { formatWithOptions, inspect, stripVTControlCharacters, types } from "node:util";
+import { formatWithOptions, inspect, types } from "node:util";
 import { Script } from "node:vm";
-import { collapseCarriageReturns, truncateMiddle } from "./output-format.mjs";
+import {
+  capLongLines,
+  collapseCarriageReturns,
+  DEFAULT_MAX_LINE_CHARS,
+  stripAnsi,
+  truncateMiddle,
+} from "./output-format.mjs";
 import { buildCatalogState, defineToolGlobals } from "./tools-proxy.mjs";
 
 const MAX_OUTPUT_CHARS = 16 * 1024 * 1024;
@@ -168,19 +174,25 @@ function replError(error, code, filename) {
   return actual;
 }
 
-function formatSubprocessStream(name, value) {
+const SUBPROCESS_STREAM_MAX_CHARS = 10_000;
+
+function formatSubprocessStream(name, value, maxLineChars = DEFAULT_MAX_LINE_CHARS) {
   const isBuffer = Buffer.isBuffer(value);
   if (isBuffer && !isUtf8(value)) return `${name}: <binary, ${value.length} bytes>`;
   // Commands can emit ANSI escapes even when our own inspector has colors disabled.
-  const text = stripVTControlCharacters(isBuffer ? value.toString("utf8") : value);
+  const text = stripAnsi(isBuffer ? value.toString("utf8") : value);
   if (isBuffer && /[\x00-\x08\x0e-\x1f\x7f]/.test(text)) return `${name}: <binary, ${value.length} bytes>`;
-  const cleaned = collapseCarriageReturns(text);
+  const collapsed = collapseCarriageReturns(text);
+  const cleaned =
+    maxLineChars > 0 && maxLineChars < SUBPROCESS_STREAM_MAX_CHARS
+      ? capLongLines(collapsed, maxLineChars).text
+      : collapsed;
   // Keep util.inspect's default string bound while preserving both start and end diagnostics.
-  const view = truncateMiddle(cleaned, 10_000).text;
+  const view = truncateMiddle(cleaned, SUBPROCESS_STREAM_MAX_CHARS).text;
   return `${name}:\n${view}`;
 }
 
-function formatSubprocessError(error) {
+function formatSubprocessError(error, maxLineChars = DEFAULT_MAX_LINE_CHARS) {
   if (!types.isNativeError(error) || !Object.hasOwn(error, "stdout") || !Object.hasOwn(error, "stderr")) return;
   // Read stream descriptors rather than invoking getters on a thrown error.
   const { stdout, stderr, output, message, stack, ...metadata } = Object.getOwnPropertyDescriptors(error);
@@ -199,20 +211,28 @@ function formatSubprocessError(error) {
   if (typeof trace !== "string") return;
   if (metadata.error?.value === error) delete metadata.error; // spawnSync timeout self-reference
   if (metadata.signal?.value === null) delete metadata.signal;
+  const cmd = metadata.cmd?.value;
+  if (typeof cmd === "string" && cmd.length > 0 && trace.includes(cmd)) {
+    const frameIdx = trace.indexOf("\n    at ");
+    const traceHeader = frameIdx === -1 ? trace : trace.slice(0, frameIdx);
+    if (typeof message?.value === "string" ? message.value.includes(cmd) : traceHeader.includes(cmd)) {
+      delete metadata.cmd;
+    }
+  }
   delete metadata.pid;
   const details = Object.defineProperties({}, metadata);
   return [
     trace,
     inspect(details, { colors: false, customInspect: false }),
-    formatSubprocessStream("stdout", stdout.value),
-    formatSubprocessStream("stderr", stderr.value),
+    formatSubprocessStream("stdout", stdout.value, maxLineChars),
+    formatSubprocessStream("stderr", stderr.value, maxLineChars),
   ].join("\n");
 }
 
-function formatReplError(error) {
+function formatReplError(error, maxLineChars = DEFAULT_MAX_LINE_CHARS) {
   if (typeof error === "string") return error;
   try {
-    const subprocess = formatSubprocessError(error);
+    const subprocess = formatSubprocessError(error, maxLineChars);
     if (subprocess !== undefined) return subprocess;
   } catch {
     /* Fall back to generic inspection for unusual error objects. */
@@ -555,6 +575,7 @@ async function runCell(message) {
   const span = {
     cellId,
     hasBridge: Boolean(hasBridge),
+    maxLineChars: typeof message.maxLineChars === "number" ? message.maxLineChars : DEFAULT_MAX_LINE_CHARS,
     catalog: cachedCatalog,
     settled: false,
     outputChars: 0,
@@ -594,7 +615,7 @@ async function runCell(message) {
     flushPendingText(span);
     span.settled = true;
     settlePendingHostCalls(span, "REPL cell failed before host call completed.");
-    sendIpc({ type: "done", cellId, rssBytes: process.memoryUsage().rss, ok: false, error: formatReplError(error) });
+    sendIpc({ type: "done", cellId, rssBytes: process.memoryUsage().rss, ok: false, error: formatReplError(error, span.maxLineChars) });
   } finally {
     activeEvalReject = null;
     if (activeSpan === span) activeSpan = undefined;
@@ -649,7 +670,7 @@ process.on("uncaughtException", (error) => {
     flushPendingText(span);
     span.settled = true;
     settlePendingHostCalls(span, "REPL cell crashed with uncaught exception.");
-    sendIpc({ type: "done", cellId: span.cellId, ok: false, error: formatReplError(error) });
+    sendIpc({ type: "done", cellId: span.cellId, ok: false, error: formatReplError(error, span.maxLineChars) });
   }
   process.exit(1);
 });
@@ -658,7 +679,7 @@ process.on("unhandledRejection", (reason) => {
   const span = activeSpan;
   if (span && !span.settled) {
     try {
-      pushLine(span, `UnhandledPromiseRejection: ${formatReplError(reason)}`);
+      pushLine(span, `UnhandledPromiseRejection: ${formatReplError(reason, span.maxLineChars)}`);
     } catch {
       /* Ignore quota overflow on background rejection notice. */
     }

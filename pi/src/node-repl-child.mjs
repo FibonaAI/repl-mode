@@ -7,9 +7,15 @@ import { join, resolve } from "node:path";
 import repl from "node:repl";
 import { PassThrough } from "node:stream";
 import { pathToFileURL } from "node:url";
-import { formatWithOptions, inspect, stripVTControlCharacters, types } from "node:util";
+import { formatWithOptions, inspect, types } from "node:util";
 import { Script } from "node:vm";
-import { collapseCarriageReturns, truncateMiddle } from "./output-format.mjs";
+import {
+	capLongLines,
+	collapseCarriageReturns,
+	DEFAULT_MAX_LINE_CHARS,
+	stripAnsi,
+	truncateMiddle,
+} from "./output-format.mjs";
 import { defineToolGlobals, EMPTY_FROZEN_TOOLS, segmentsOf } from "./tools-proxy.mjs";
 
 const MAX_OUTPUT_CHARS = 16 * 1024 * 1024;
@@ -185,19 +191,25 @@ function replError(error, code, filename) {
 	return actual;
 }
 
-function formatSubprocessStream(name, value) {
+const SUBPROCESS_STREAM_MAX_CHARS = 10_000;
+
+function formatSubprocessStream(name, value, maxLineChars = DEFAULT_MAX_LINE_CHARS) {
 	const isBuffer = Buffer.isBuffer(value);
 	if (isBuffer && !isUtf8(value)) return `${name}: <binary, ${value.length} bytes>`;
 	// Commands can emit ANSI escapes even when our own inspector has colors disabled.
-	const text = stripVTControlCharacters(isBuffer ? value.toString("utf8") : value);
+	const text = stripAnsi(isBuffer ? value.toString("utf8") : value);
 	if (isBuffer && /[\x00-\x08\x0e-\x1f\x7f]/.test(text)) return `${name}: <binary, ${value.length} bytes>`;
-	const cleaned = collapseCarriageReturns(text);
+	const collapsed = collapseCarriageReturns(text);
+	const cleaned =
+		maxLineChars > 0 && maxLineChars < SUBPROCESS_STREAM_MAX_CHARS
+			? capLongLines(collapsed, maxLineChars).text
+			: collapsed;
 	// Keep util.inspect's default string bound while preserving both start and end diagnostics.
-	const view = truncateMiddle(cleaned, 10_000).text;
+	const view = truncateMiddle(cleaned, SUBPROCESS_STREAM_MAX_CHARS).text;
 	return `${name}:\n${view}`;
 }
 
-function formatSubprocessError(error) {
+function formatSubprocessError(error, maxLineChars = DEFAULT_MAX_LINE_CHARS) {
 	if (!types.isNativeError(error) || !Object.hasOwn(error, "stdout") || !Object.hasOwn(error, "stderr")) return;
 	// Read stream descriptors rather than invoking getters on a thrown error.
 	const { stdout, stderr, output, message, stack, ...metadata } = Object.getOwnPropertyDescriptors(error);
@@ -216,20 +228,28 @@ function formatSubprocessError(error) {
 	if (typeof trace !== "string") return;
 	if (metadata.error?.value === error) delete metadata.error; // spawnSync timeout self-reference
 	if (metadata.signal?.value === null) delete metadata.signal;
+	const cmd = metadata.cmd?.value;
+	if (typeof cmd === "string" && cmd.length > 0 && trace.includes(cmd)) {
+		const frameIdx = trace.indexOf("\n    at ");
+		const traceHeader = frameIdx === -1 ? trace : trace.slice(0, frameIdx);
+		if (typeof message?.value === "string" ? message.value.includes(cmd) : traceHeader.includes(cmd)) {
+			delete metadata.cmd;
+		}
+	}
 	delete metadata.pid;
 	const details = Object.defineProperties({}, metadata);
 	return [
 		trace,
 		inspect(details, { colors: false, customInspect: false }),
-		formatSubprocessStream("stdout", stdout.value),
-		formatSubprocessStream("stderr", stderr.value),
+		formatSubprocessStream("stdout", stdout.value, maxLineChars),
+		formatSubprocessStream("stderr", stderr.value, maxLineChars),
 	].join("\n");
 }
 
-function formatReplError(error) {
+function formatReplError(error, maxLineChars = DEFAULT_MAX_LINE_CHARS) {
 	if (typeof error === "string") return error;
 	try {
-		const subprocess = formatSubprocessError(error);
+		const subprocess = formatSubprocessError(error, maxLineChars);
 		if (subprocess !== undefined) return subprocess;
 	} catch {
 		/* Fall back to generic inspection for unusual error objects. */
@@ -671,7 +691,7 @@ process.on("uncaughtException", onRuntimeError);
 process.on("unhandledRejection", onRuntimeError);
 process.on("disconnect", () => process.exit(0));
 
-function handleExecute({ cellId, code, hasBridge, catalog, pendingNamespaces }) {
+function handleExecute({ cellId, code, hasBridge, catalog, pendingNamespaces, maxLineChars }) {
 	if (catalog) {
 		const toolIdentifiers = catalog.toolIdentifiers ?? [];
 		const rawToolNames = catalog.rawToolNames ?? [];
@@ -694,6 +714,7 @@ function handleExecute({ cellId, code, hasBridge, catalog, pendingNamespaces }) 
 	const span = {
 		cellId,
 		hasBridge: Boolean(hasBridge),
+		maxLineChars: typeof maxLineChars === "number" ? maxLineChars : DEFAULT_MAX_LINE_CHARS,
 		toolIdentifiers: activeCatalog.toolIdentifiers,
 		toolSegments: activeCatalog.toolSegments ?? activeCatalog.toolIdentifiers.map(segmentsOf),
 		toolNameSet: activeCatalog.toolNameSet,
@@ -723,7 +744,7 @@ function handleExecute({ cellId, code, hasBridge, catalog, pendingNamespaces }) 
 			}
 			span.pendingHostCalls.clear();
 			try {
-				sendIpc({ type: "done", cellId, rssBytes: process.memoryUsage.rss(), ok: !error, ...(error ? { error: formatReplError(error) } : {}) });
+				sendIpc({ type: "done", cellId, rssBytes: process.memoryUsage.rss(), ok: !error, ...(error ? { error: formatReplError(error, span.maxLineChars) } : {}) });
 			} catch (renderFailure) {
 				sendIpc({
 					type: "done",

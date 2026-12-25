@@ -43,6 +43,7 @@ If other plugins register tools, list this plugin last so it can bridge their to
 | `inlineBudget` | `0` | Estimated tokens for inlining additional unpinned codemode tools in `# Code Mode` (hidden direct tools and pinned tools are always inlined; other tools are discovered via `search(...)`). |
 | `defaultTimeout` | `300` | Seconds per cell. |
 | `maxViewChars` | `50000` | Max inline output characters; longer output is truncated and saved to a file. |
+| `maxLineChars` | `4000` | Max inline characters per single line before capping (`0` disables; raw output is saved on spill). |
 | `maxMemoryMiB` | `512` | REPL memory limit in MiB. Exceeding it resets the REPL. |
 | `allowPackageInstall` | `false` | Allow package installs in `$REPL_ENV`. |
 | `envDir` | `~/.local/share/opencode/opencode-repl-mode/env` | Directory for REPL packages. |

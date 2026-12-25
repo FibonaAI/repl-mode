@@ -1,7 +1,19 @@
+import { stripVTControlCharacters } from "node:util";
+
 export const DEFAULT_MAX_VIEW_CHARS = 50_000;
+export const DEFAULT_MAX_LINE_CHARS = 4_000;
+const CARET_CONTEXT_BEFORE = 400;
+const MAX_CARET_MARKER_LEN = 200;
 
 export function formatTimeoutSeconds(seconds) {
   return `${Number(seconds.toFixed(3))}s`;
+}
+
+/**
+ * Strip ANSI/VT terminal escape sequences from text for model-facing views.
+ */
+export function stripAnsi(text) {
+  return stripVTControlCharacters(text);
 }
 
 /**
@@ -59,6 +71,118 @@ function countLines(text) {
     if (text.charCodeAt(i) === 10) count += 1;
   }
   return text.endsWith("\n") ? count - 1 : count;
+}
+
+function parseCaretLine(line) {
+  const match = /^(?:[ \t]*[|│])?[ \t]*([~^]+)[ \t]*$/.exec(line);
+  if (!match) return null;
+  const marker = match[1];
+  if (!marker.includes("^") || marker.length > MAX_CARET_MARKER_LEN) return null;
+  const markerStart = line.indexOf(marker);
+  return { markerStart, markerEnd: markerStart + marker.length, marker };
+}
+
+function capSingleLineMiddle(line, limit) {
+  let contentBudget = limit;
+  for (let k = 0; k < 2; k += 1) {
+    const estOmitted = Math.max(1, line.length - contentBudget);
+    const noticeLen = ` [... ${estOmitted} characters omitted ...] `.length;
+    contentBudget = Math.max(0, limit - noticeLen);
+  }
+  if (contentBudget === 0) {
+    return { text: `[... ${line.length} characters omitted ...]`, headEnd: 0 };
+  }
+  const headBudget = Math.floor(contentBudget / 3);
+  const tailBudget = contentBudget - headBudget;
+  const headEnd = safeEndIndex(line, headBudget);
+  const tailStart = safeStartIndex(line, Math.max(headEnd, line.length - tailBudget));
+  const omittedChars = Math.max(0, tailStart - headEnd);
+  if (omittedChars === 0) {
+    return { text: line, headEnd: line.length };
+  }
+  const head = line.slice(0, headEnd);
+  const tail = line.slice(tailStart);
+  const notice = `[... ${omittedChars} characters omitted ...]`;
+  const prefix = head === "" ? "" : " ";
+  const suffix = tail === "" ? "" : " ";
+  return {
+    text: `${head}${prefix}${notice}${suffix}${tail}`,
+    headEnd,
+  };
+}
+
+function capSingleLineAroundCaret(line, caret, limit) {
+  let windowBudget = limit;
+  let before = 0;
+  let rawStart = 0;
+  let rawEnd = line.length;
+  for (let k = 0; k < 3; k += 1) {
+    before = Math.min(
+      CARET_CONTEXT_BEFORE,
+      Math.floor(windowBudget / 3),
+      Math.max(0, windowBudget - caret.marker.length),
+    );
+    rawStart = Math.max(0, caret.markerStart - before);
+    rawEnd = Math.min(line.length, rawStart + windowBudget);
+    const leftLen = rawStart > 0 ? `[... ${rawStart} characters omitted ...] `.length : 0;
+    const rightLen = rawEnd < line.length ? ` [... ${line.length - rawEnd} characters omitted ...]`.length : 0;
+    const nextBudget = Math.max(0, limit - leftLen - rightLen);
+    if (nextBudget === windowBudget) break;
+    windowBudget = nextBudget;
+  }
+  if (windowBudget < caret.marker.length) return null;
+
+  const winStart = safeStartIndex(line, rawStart);
+  const winEnd = safeEndIndex(line, Math.max(winStart, rawEnd));
+  if (winStart === 0 && winEnd === line.length) return null;
+
+  const leftNotice = winStart > 0 ? `[... ${winStart} characters omitted ...] ` : "";
+  const rightNotice = winEnd < line.length ? ` [... ${line.length - winEnd} characters omitted ...]` : "";
+  const cappedLine = `${leftNotice}${line.slice(winStart, winEnd)}${rightNotice}`;
+  const leadingPad =
+    caret.markerStart > winStart ? line.slice(winStart, caret.markerStart).replace(/[^\t]/g, " ") : "";
+  const alignedCaretLine = `${" ".repeat(leftNotice.length)}${leadingPad}${caret.marker}`;
+  return { line: cappedLine, caretLine: alignedCaretLine };
+}
+
+/**
+ * Cap extraordinarily long individual lines (such as minified JS bundles or
+ * single-line dumps) to `maxLineChars`, preserving line count and CRLF endings.
+ * When an immediately following caret line (`^`) points past the head window,
+ * keeps a window around the caret and realigns the caret underneath it.
+ */
+export function capLongLines(text, maxLineChars = DEFAULT_MAX_LINE_CHARS) {
+  const limit = Math.max(0, Math.floor(maxLineChars));
+  if (limit === 0 || text.length <= limit) {
+    return { text, truncated: false, cappedLines: 0 };
+  }
+  const parts = text.split(/(\r?\n)/);
+  let cappedLines = 0;
+  for (let i = 0; i < parts.length; i += 2) {
+    const line = parts[i];
+    if (line.length <= limit) continue;
+    const middle = capSingleLineMiddle(line, limit);
+    const nextLine = i + 2 < parts.length ? parts[i + 2] : undefined;
+    const caret = nextLine !== undefined ? parseCaretLine(nextLine) : null;
+    if (caret && caret.markerStart < line.length && caret.markerEnd > middle.headEnd) {
+      const around = capSingleLineAroundCaret(line, caret, limit);
+      if (around) {
+        parts[i] = around.line;
+        parts[i + 2] = around.caretLine;
+        cappedLines += 1;
+        i += 2;
+        continue;
+      }
+    }
+    if (middle.text !== line) {
+      parts[i] = middle.text;
+      cappedLines += 1;
+    }
+  }
+  if (cappedLines === 0) {
+    return { text, truncated: false, cappedLines: 0 };
+  }
+  return { text: parts.join(""), truncated: true, cappedLines };
 }
 
 export function formatOmittedRange(info) {
@@ -195,4 +319,75 @@ export function truncateMiddle(text, maxChars, formatNotice) {
     text: `${head}${prefix}${notice}${suffix}${tail}`,
     truncated: true,
   };
+}
+
+/**
+ * Prepare the model-facing output and error views: strip ANSI/VT escapes,
+ * collapse bare carriage returns, cap ultra-long single lines when below the
+ * overall view limit, and enforce one shared `maxViewChars` budget while
+ * spilling raw uncleaned text via `spill`.
+ */
+export function formatOutputAndErrorView(
+  rawOutput,
+  rawError,
+  maxViewChars,
+  spill,
+  maxLineChars = DEFAULT_MAX_LINE_CHARS,
+) {
+  const cleanedOutput = collapseCarriageReturns(stripAnsi(rawOutput));
+  const cleanedError = collapseCarriageReturns(stripAnsi(rawError));
+
+  const shouldCapLines = maxLineChars > 0 && maxLineChars < maxViewChars;
+  const cappedOutput = shouldCapLines
+    ? capLongLines(cleanedOutput, maxLineChars)
+    : { text: cleanedOutput, truncated: false, cappedLines: 0 };
+  const cappedError = shouldCapLines
+    ? capLongLines(cleanedError, maxLineChars)
+    : { text: cleanedError, truncated: false, cappedLines: 0 };
+
+  const viewOutput = cappedOutput.text;
+  const viewError = cappedError.text;
+  const {
+    outputBudget,
+    errorBudget,
+    needsTruncation: needsBudgetTruncation,
+  } = splitOutputErrorBudgets(viewOutput.length, viewError.length, maxViewChars);
+  const anyLineCapped = cappedOutput.truncated || cappedError.truncated;
+  if (!needsBudgetTruncation && !anyLineCapped) {
+    return { outputText: viewOutput, errorText: viewError, truncated: false, fullOutputPath: undefined };
+  }
+
+  const rawToSpill = rawOutput && rawError ? `${rawOutput}\n${rawError}` : (rawOutput || rawError);
+  const { fullOutputPath, spillSuffix } = spill(rawToSpill);
+
+  const outputBudgetTruncated = viewOutput.length > outputBudget;
+  const errorBudgetTruncated = viewError.length > errorBudget;
+
+  let outputText = outputBudgetTruncated
+    ? truncateMiddle(
+        viewOutput,
+        outputBudget,
+        (info) => `[Output truncated: ${formatOmittedRange(info)}${spillSuffix}]`,
+      ).text
+    : viewOutput;
+  let errorText = errorBudgetTruncated
+    ? truncateMiddle(
+        viewError,
+        errorBudget,
+        (info) => `[Error truncated: ${formatOmittedRange(info)}${spillSuffix}]`,
+      ).text
+    : viewError;
+
+  if (!outputBudgetTruncated && !errorBudgetTruncated && anyLineCapped) {
+    const totalCapped = cappedOutput.cappedLines + cappedError.cappedLines;
+    const lineWord = totalCapped === 1 ? "1 line" : `${totalCapped} lines`;
+    const capNotice = `[Long lines truncated: ${lineWord} exceeded ${maxLineChars} characters${spillSuffix}]`;
+    if (cappedError.truncated) {
+      errorText = errorText ? `${errorText}\n${capNotice}` : capNotice;
+    } else {
+      outputText = outputText ? `${outputText}\n${capNotice}` : capNotice;
+    }
+  }
+
+  return { outputText, errorText, truncated: true, fullOutputPath };
 }

@@ -3470,3 +3470,82 @@ test("replMode.mode='on' keeps built-in tool_search completely unchanged alongsi
 	assert.equal(cmResult.isError, false);
 	assert.deepEqual(JSON.parse(messageText(cmResult)), { hasTs: false, res: "on-secret:k2" });
 });
+
+test("replMode.maxLineChars configures per-line capping, disables at 0 across /reload without resetting REPL, and validates cleanly", async (t) => {
+	const rel = await createTestSession(t, {
+		initialActiveToolNames: ["read", "bash", "codemode"],
+		useDiskSettings: true,
+		settings: { replMode: { mode: "pure", maxLineChars: 250 } },
+		steps: [
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-cap-on",
+						name: "codemode",
+						arguments: { code: 'var keptLine = 42; console.log("PID=" + process.pid); console.log("L:" + "x".repeat(700) + ":R");' },
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "capped" }], stopReason: "stop" },
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-cap-off",
+						name: "codemode",
+						arguments: { code: 'console.log("PID=" + process.pid + ",KEPT=" + keptLine); console.log("L:" + "y".repeat(5000) + ":R");' },
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "uncapped" }], stopReason: "stop" },
+		],
+	});
+
+	await rel.session.prompt("with maxLineChars=250", { expandPromptTemplates: false });
+	const r1 = rel.session.messages.filter((m) => m.role === "toolResult")[0];
+	assert.equal(r1.isError, false);
+	assert.equal(r1.details.truncated, true);
+	const r1Text = messageText(r1);
+	const pid1 = Number(/^PID=(\d+)/.exec(r1Text)?.[1]);
+	assert.ok(Number.isInteger(pid1) && pid1 > 0);
+	assert.match(r1Text, /Long lines truncated: 1 line exceeded 250 characters/);
+
+	writeFileSync(
+		join(rel.agentDir, "settings.json"),
+		JSON.stringify({ compaction: { enabled: false }, retry: { enabled: false }, replMode: { mode: "pure", maxLineChars: 0 } }),
+	);
+	await rel.session.reload();
+	await rel.session.prompt("with maxLineChars=0", { expandPromptTemplates: false });
+	const r2 = rel.session.messages.filter((m) => m.role === "toolResult")[1];
+	assert.equal(r2.isError, false);
+	assert.equal(r2.details.truncated, false);
+	const r2Text = messageText(r2);
+	assert.match(r2Text, new RegExp(`PID=${pid1},KEPT=42`));
+	assert.ok(r2Text.includes("L:" + "y".repeat(5000) + ":R"));
+
+	const bad = await createTestSession(t, {
+		initialActiveToolNames: ["read", "bash", "codemode"],
+		settings: { replMode: { mode: "pure", maxLineChars: -1 } },
+		steps: [
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-bad-line-limit",
+						name: "codemode",
+						arguments: { code: "console.log(1)" },
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "handled" }], stopReason: "stop" },
+		],
+	});
+	await bad.session.prompt("invalid maxLineChars", { expandPromptTemplates: false });
+	const badResult = bad.session.messages.filter((m) => m.role === "toolResult")[0];
+	assert.equal(badResult.isError, true);
+	assert.match(messageText(badResult), /replMode\.maxLineChars must be a non-negative integer/);
+});

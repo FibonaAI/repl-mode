@@ -13,15 +13,13 @@ import {
 	finalizeCapturedImages,
 } from "./images.ts";
 import {
-	collapseCarriageReturns,
+	DEFAULT_MAX_LINE_CHARS,
 	DEFAULT_MAX_VIEW_CHARS,
-	formatOmittedRange,
+	formatOutputAndErrorView,
 	formatTimeoutSeconds,
-	splitOutputErrorBudgets,
-	truncateMiddle,
 } from "./output-format.mjs";
 
-export { DEFAULT_MAX_VIEW_CHARS };
+export { DEFAULT_MAX_LINE_CHARS, DEFAULT_MAX_VIEW_CHARS };
 export const DEFAULT_CELL_TIMEOUT_SECONDS = 300;
 const MAX_TIMER_MS = 2_147_483_647;
 const MAX_STDERR_TAIL_BYTES = 4096;
@@ -68,6 +66,8 @@ export interface NodeReplRuntimeOptions {
 	defaultTimeout?: number | null;
 	maxMemoryMiB?: number;
 	maxViewChars?: number;
+	/** Maximum characters per individual line in the inline view before capping (default 4000; 0 disables). */
+	maxLineChars?: number;
 	/** Called when the REPL child process exits unexpectedly while idle between cells. */
 	onUnexpectedExit?: (reason: string) => void;
 	/** Optional override for the child REPL entrypoint script path (defaults to the bundled `node-repl-child.mjs`). */
@@ -79,6 +79,7 @@ export interface NodeReplExecuteOptions {
 	signal?: AbortSignal;
 	timeoutMs?: number | null;
 	maxViewChars?: number;
+	maxLineChars?: number;
 	toolBridge?: ReplToolBridge;
 	calls?: ReplNestedCallRecord[];
 	imageOptions?: Omit<FinalizeImageOptions, "outputDir">;
@@ -184,54 +185,37 @@ export function resolveMaxViewChars(value: unknown): number {
 	return value;
 }
 
+export function resolveMaxLineChars(value: unknown): number {
+	if (value === undefined || value === null) return DEFAULT_MAX_LINE_CHARS;
+	if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+		throw new TypeError("replMode.maxLineChars must be a non-negative integer (0 to disable)");
+	}
+	return value;
+}
+
 function formatCellTextView(
 	rawOutput: string,
 	rawError: string,
 	outputDir: string,
 	maxViewChars: number,
+	maxLineChars: number,
 ): { outputText: string; errorText: string; truncated: boolean; fullOutputPath: string | undefined } {
-	const viewOutput = collapseCarriageReturns(rawOutput);
-	const viewError = collapseCarriageReturns(rawError);
-	const { outputBudget, errorBudget, needsTruncation } = splitOutputErrorBudgets(
-		viewOutput.length,
-		viewError.length,
+	return formatOutputAndErrorView(
+		rawOutput,
+		rawError,
 		maxViewChars,
+		(rawToSpill) => {
+			try {
+				mkdirSync(outputDir, { recursive: true });
+				const spillPath = join(outputDir, `pi-repl-${randomUUID()}.txt`);
+				writeFileSync(spillPath, rawToSpill, { mode: 0o600, flag: "wx" });
+				return { fullOutputPath: spillPath, spillSuffix: `. Full output saved to: ${spillPath}` };
+			} catch (saveErr) {
+				return { fullOutputPath: undefined, spillSuffix: `. Could not save full output: ${formatReplError(saveErr)}` };
+			}
+		},
+		maxLineChars,
 	);
-	if (!needsTruncation) {
-		return { outputText: viewOutput, errorText: viewError, truncated: false, fullOutputPath: undefined };
-	}
-
-	const rawToSpill = rawOutput && rawError ? `${rawOutput}\n${rawError}` : (rawOutput || rawError);
-	let fullOutputPath: string | undefined;
-	let spillSuffix = "";
-	try {
-		mkdirSync(outputDir, { recursive: true });
-		const spillPath = join(outputDir, `pi-repl-${randomUUID()}.txt`);
-		writeFileSync(spillPath, rawToSpill, { mode: 0o600, flag: "wx" });
-		fullOutputPath = spillPath;
-		spillSuffix = `. Full output saved to: ${spillPath}`;
-	} catch (saveErr) {
-		spillSuffix = `. Could not save full output: ${formatReplError(saveErr)}`;
-	}
-
-	const outputText =
-		viewOutput.length > outputBudget
-			? truncateMiddle(
-					viewOutput,
-					outputBudget,
-					(info) => `[Output truncated: ${formatOmittedRange(info)}${spillSuffix}]`,
-				).text
-			: viewOutput;
-	const errorText =
-		viewError.length > errorBudget
-			? truncateMiddle(
-					viewError,
-					errorBudget,
-					(info) => `[Error truncated: ${formatOmittedRange(info)}${spillSuffix}]`,
-				).text
-			: viewError;
-
-	return { outputText, errorText, truncated: true, fullOutputPath };
 }
 
 function resolveTimeoutMs(value: number | null | undefined, fallbackSeconds: number | null): number | null {
@@ -337,6 +321,7 @@ export class NodeReplRuntime {
 	readonly envDir: string | undefined;
 	readonly defaultTimeout: number | null;
 	readonly maxViewChars: number;
+	readonly maxLineChars: number;
 	readonly maxMemoryMiB: number;
 	private _stopMemoryWatch?: () => void;
 	closed = false;
@@ -368,6 +353,7 @@ export class NodeReplRuntime {
 		this.defaultTimeout =
 			options.defaultTimeout === undefined ? DEFAULT_CELL_TIMEOUT_SECONDS : options.defaultTimeout;
 		this.maxViewChars = resolveMaxViewChars(options.maxViewChars);
+		this.maxLineChars = resolveMaxLineChars(options.maxLineChars);
 		this._childScriptPath = options.childScriptPath ? resolve(options.childScriptPath) : CHILD_SCRIPT_PATH;
 		this._onUnexpectedExit = options.onUnexpectedExit;
 		registerExitCleanup();
@@ -631,6 +617,7 @@ export class NodeReplRuntime {
 
 		const timeoutMs = resolveTimeoutMs(options.timeoutMs, this.defaultTimeout);
 		const maxViewChars = options.maxViewChars === undefined ? this.maxViewChars : resolveMaxViewChars(options.maxViewChars);
+		const maxLineChars = options.maxLineChars === undefined ? this.maxLineChars : resolveMaxLineChars(options.maxLineChars);
 		const { signal, toolBridge, imageOptions } = options;
 		const calls = options.calls ?? toolBridge?.getCalls() ?? [];
 
@@ -732,7 +719,7 @@ export class NodeReplRuntime {
 								errorText,
 								truncated,
 								fullOutputPath,
-							} = formatCellTextView(combineCapturedText(ordered), resultError ?? "", this.outputDir, maxViewChars);
+							} = formatCellTextView(combineCapturedText(ordered), resultError ?? "", this.outputDir, maxViewChars, maxLineChars);
 
 							const textSections: string[] = [];
 							if (capturedText) textSections.push(capturedText);
@@ -889,6 +876,7 @@ export class NodeReplRuntime {
 					cellId,
 					code,
 					hasBridge: Boolean(toolBridge),
+					maxLineChars,
 					pendingNamespaces: toolBridge?.pendingNamespaces ? [...toolBridge.pendingNamespaces] : [],
 					...(needsCatalogSync && toolBridge
 						? {

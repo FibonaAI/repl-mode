@@ -4,7 +4,14 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BunReplRuntime, DEFAULT_CELL_TIMEOUT_SECONDS, DEFAULT_MAX_VIEW_CHARS, resolveMaxViewChars } from "../src/bun-repl.mjs";
+import {
+  BunReplRuntime,
+  DEFAULT_CELL_TIMEOUT_SECONDS,
+  DEFAULT_MAX_LINE_CHARS,
+  DEFAULT_MAX_VIEW_CHARS,
+  resolveMaxLineChars,
+  resolveMaxViewChars,
+} from "../src/bun-repl.mjs";
 import { DEFAULT_MAX_MEMORY_MIB } from "../src/repl-memory.mjs";
 import { buildCodemodeDescription, buildReplPromptGuidelines } from "../src/prompt.mjs";
 import { buildReplToolCatalogSync, createReplToolBridge } from "../src/bridge.mjs";
@@ -1299,6 +1306,160 @@ spawnSync(${JSON.stringify(process.execPath)}, ["-e", "setTimeout(() => {}, 1000
     assert.match(abortRes.details.replResetReason, /execution aborted.*signal SIGTERM/);
     await new Promise((r) => setTimeout(r, 150));
     assert.equal(isPidAlive(abortGcPid), false, `Grandchild PID ${abortGcPid} should be terminated when child exits during abort interrupt`);
+  } finally {
+    await runtime.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("BunReplRuntime deduplicates cmd in subprocess errors, strips ANSI uniformly, and caps ultra-long lines with raw spill", { skip: !BUN_BIN }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oc-repl-fmt-enh-"));
+  const runtime = new BunReplRuntime({ cwd: dir, bunBin: BUN_BIN, outputDir: join(dir, "out") });
+  try {
+    // 1. promisify(exec) and promisify(execFile) omit duplicate cmd when trace already contains it.
+    const longCmd = ": " + "CMD_PART_".repeat(20) + "; exit 4";
+    const asyncExec = await runtime.execute(
+      `await require("node:util").promisify(require("node:child_process").exec)(${JSON.stringify(longCmd)})`,
+    );
+    assert.equal(asyncExec.isError, true);
+    assert.equal(asyncExec.content.split("CMD_PART_".repeat(20)).length, 2, "expected cmd only once in trace");
+    assert.doesNotMatch(asyncExec.content, /\bcmd:/);
+    assert.match(asyncExec.content, /code:\s*4/);
+    assert.match(asyncExec.content, /killed:\s*false/);
+
+    const multilineCmd = "echo line1\necho errline >&2\nexit 5";
+    const asyncMultiline = await runtime.execute(
+      `await require("node:util").promisify(require("node:child_process").exec)(${JSON.stringify(multilineCmd)})`,
+    );
+    assert.equal(asyncMultiline.isError, true);
+    assert.doesNotMatch(asyncMultiline.content, /\bcmd:/);
+    assert.match(asyncMultiline.content, /code:\s*5/);
+
+    const asyncExecFile = await runtime.execute(
+      `await require("node:util").promisify(require("node:child_process").execFile)(${JSON.stringify(process.execPath)}, ["-e", "console.error('EXECFILE_ERR'); process.exit(6)"])`,
+    );
+    assert.equal(asyncExecFile.isError, true);
+    assert.doesNotMatch(asyncExecFile.content, /\bcmd:/);
+    assert.match(asyncExecFile.content, /code:\s*6/);
+    assert.match(asyncExecFile.content, /stderr:\nEXECFILE_ERR/);
+
+    // When cmd is NOT present in error message/trace, keep cmd in metadata.
+    const syntheticCmd = await runtime.execute(
+      'throw Object.assign(new Error("opaque failure"), { cmd: "unique-hidden-cmd --flag", killed: false, code: 9, stdout: "", stderr: "" })',
+    );
+    assert.equal(syntheticCmd.isError, true);
+    assert.match(syntheticCmd.content, /cmd:\s*["']unique-hidden-cmd --flag["']/);
+
+    // 2. Uniform ANSI stripping across console.log(spawnSync().stdout), custom errors, and spilled outputs.
+    const ansiStdout = await runtime.execute(
+      `console.log(require("node:child_process").spawnSync(${JSON.stringify(process.execPath)}, ["-e", "process.stdout.write('\\x1b[32mPASS\\x1b[0m \\x1b[1msuite\\x1b[0m')"], { encoding: "utf8" }).stdout)`,
+    );
+    assert.equal(ansiStdout.isError, false);
+    assert.equal(ansiStdout.content, "PASS suite");
+    assert.doesNotMatch(ansiStdout.content, /\x1b/);
+
+    const ansiCustomErr = await runtime.execute(
+      String.raw`throw new Error("\x1b[31mFAIL\x1b[0m \x1b[2mexpected 1 to be 2\x1b[0m")`,
+    );
+    assert.equal(ansiCustomErr.isError, true);
+    assert.match(ansiCustomErr.content, /FAIL expected 1 to be 2/);
+    assert.doesNotMatch(ansiCustomErr.content, /\x1b/);
+
+    const ansiSpill = await runtime.execute(
+      String.raw`process.stdout.write("\x1b[31mCOLOR_HEAD\x1b[0m\n" + "x".repeat(1000))`,
+      { maxViewChars: 200 },
+    );
+    assert.equal(ansiSpill.details.truncated, true);
+    assert.doesNotMatch(ansiSpill.content, /\x1b/);
+    assert.match(ansiSpill.content, /^COLOR_HEAD\n/);
+    assert.match(readFileSync(ansiSpill.details.fullOutputPath, "utf8"), /^\x1b\[31mCOLOR_HEAD\x1b\[0m\n/);
+
+    // 3. Per-line capping protects against minified bundle errors while preserving normal JSON and raw spills.
+    const normalJson = await runtime.execute(
+      'console.log(JSON.stringify({ ok: true, items: Array.from({ length: 40 }, (_, i) => ({ id: i, label: "row-" + i })) }))',
+    );
+    assert.equal(normalJson.isError, false);
+    assert.equal(normalJson.details.truncated, false);
+    assert.equal(normalJson.details.fullOutputPath, undefined);
+    assert.equal(JSON.parse(normalJson.content).items.length, 40);
+
+    const minifiedErr = await runtime.execute(`
+      const left = "var x=1;".repeat(800);
+      const right = "var y=2;".repeat(800);
+      throw "bundle.mjs:1\\n" + left + "CRASH_SITE()" + right + "\\n" + " ".repeat(left.length) + "^~~~\\nTypeError: CRASH_SITE is not a function";
+    `);
+    assert.equal(minifiedErr.isError, true);
+    assert.equal(minifiedErr.details.truncated, true);
+    assert.ok(minifiedErr.details.fullOutputPath);
+    const minLines = minifiedErr.content.split("\n");
+    assert.ok(minLines[1].length <= 4000, `expected capped bundle line <= 4000, got ${minLines[1].length}`);
+    assert.equal(minLines[2].indexOf("^~~~"), minLines[1].indexOf("CRASH_SITE()"));
+    assert.match(minifiedErr.content, /Long lines truncated: 1 line exceeded 4000 characters\. Full output saved to:/);
+    assert.ok(readFileSync(minifiedErr.details.fullOutputPath, "utf8").length > 12_000);
+
+    // Ultra-long minified line inside subprocess stderr is capped before the 10,000-char stream limit so trailing lines survive.
+    const subprocLongLine = await runtime.execute(
+      `require("node:child_process").execFileSync(${JSON.stringify(process.execPath)}, ["-e", "console.log('HEADER_LINE'); console.log('var z=0;'.repeat(2500)); console.log('TRAIL_DIAG_LINE'); process.exit(2)"], { encoding: "utf8", stdio: "pipe" })`,
+    );
+    assert.equal(subprocLongLine.isError, true);
+    assert.match(subprocLongLine.content, /HEADER_LINE/);
+    assert.match(subprocLongLine.content, /TRAIL_DIAG_LINE/);
+    assert.match(subprocLongLine.content, /characters omitted/);
+    assert.ok(subprocLongLine.content.split("\n").every((line) => line.length <= 4000));
+    assert.ok(subprocLongLine.content.length < 7000);
+  } finally {
+    await runtime.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("BunReplRuntime supports configurable maxLineChars including 0 to disable per-line capping", { skip: !BUN_BIN }, async () => {
+  assert.equal(resolveMaxLineChars(undefined), DEFAULT_MAX_LINE_CHARS);
+  assert.equal(resolveMaxLineChars(null), DEFAULT_MAX_LINE_CHARS);
+  assert.equal(resolveMaxLineChars(0), 0);
+  assert.equal(resolveMaxLineChars(250), 250);
+  assert.throws(() => resolveMaxLineChars(-1), TypeError);
+  assert.throws(() => resolveMaxLineChars(1.5), TypeError);
+  assert.throws(() => resolveMaxLineChars("200"), TypeError);
+  assert.equal(normalizeOptions({}, {}).maxLineChars, DEFAULT_MAX_LINE_CHARS);
+  assert.equal(normalizeOptions({}, { maxLineChars: 0 }).maxLineChars, 0);
+  assert.equal(normalizeOptions({}, { maxLineChars: 1200 }).maxLineChars, 1200);
+  assert.throws(() => normalizeOptions({}, { maxLineChars: -5 }), TypeError);
+
+  const dir = mkdtempSync(join(tmpdir(), "oc-repl-maxline-"));
+  const runtime = new BunReplRuntime({ cwd: dir, bunBin: BUN_BIN, outputDir: join(dir, "out") });
+  try {
+    const tight = await runtime.execute('console.log("S:" + "a".repeat(600) + ":E")', { maxLineChars: 200 });
+    assert.equal(tight.isError, false);
+    assert.equal(tight.details.truncated, true);
+    assert.ok(tight.details.fullOutputPath);
+    const tightLines = tight.content.split("\n");
+    assert.ok(tightLines[0].length <= 200, `expected <= 200, got ${tightLines[0].length}`);
+    assert.match(tight.content, /Long lines truncated: 1 line exceeded 200 characters\. Full output saved to:/);
+    assert.equal(readFileSync(tight.details.fullOutputPath, "utf8"), "S:" + "a".repeat(600) + ":E");
+
+    const uncapped = await runtime.execute('console.log("RAW:" + "b".repeat(6000) + ":END")', { maxLineChars: 0 });
+    assert.equal(uncapped.isError, false);
+    assert.equal(uncapped.details.truncated, false);
+    assert.equal(uncapped.details.fullOutputPath, undefined);
+    assert.equal(uncapped.content, "RAW:" + "b".repeat(6000) + ":END");
+
+    const subprocDisabled = await runtime.execute(
+      `require("node:child_process").execFileSync(${JSON.stringify(process.execPath)}, ["-e", "console.log('SUB:' + 'q'.repeat(6000) + ':FIN'); process.exit(2)"], { encoding: "utf8", stdio: "pipe" })`,
+      { maxLineChars: 0 },
+    );
+    assert.equal(subprocDisabled.isError, true);
+    assert.equal(subprocDisabled.details.truncated, false);
+    assert.match(subprocDisabled.content, new RegExp(`SUB:${"q".repeat(6000)}:FIN`));
+    assert.doesNotMatch(subprocDisabled.content, /characters omitted/);
+
+    const subprocTight = await runtime.execute(
+      `require("node:child_process").execFileSync(${JSON.stringify(process.execPath)}, ["-e", "console.log('H'); console.log('q'.repeat(1000)); console.log('T'); process.exit(2)"], { encoding: "utf8", stdio: "pipe" })`,
+      { maxLineChars: 200 },
+    );
+    assert.equal(subprocTight.isError, true);
+    const cappedLine = subprocTight.content.split("\n").find((line) => line.includes("characters omitted"));
+    assert.ok(cappedLine && cappedLine.length <= 200, `expected capped subprocess line <= 200, got ${cappedLine?.length}`);
   } finally {
     await runtime.close();
     rmSync(dir, { recursive: true, force: true });
