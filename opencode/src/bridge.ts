@@ -1,5 +1,5 @@
-import { formatCallPath, renderCodeModeSection, renderToolSignature } from "./declarations.mjs";
-import { comparableName } from "./tools-proxy.mjs";
+import { formatCallPath, renderCodeModeSection, renderToolSignature } from "./declarations.ts";
+import { comparableName } from "./tools-proxy.ts";
 
 // Default optional inline budget for unpinned codemode-only tools (matches Pi 1.10 & OpenCode 2.6).
 // Hidden direct tools (in only/pure) and pinned tools are always force-inlined regardless of budget.
@@ -191,8 +191,8 @@ function collectNamespaceDescriptions(namespace, nsMap) {
  * (safe for OpenCode's synchronous `ctx.tool.transform` callback).
  */
 export function buildReplToolCatalogSync(
-  rawTools,
-  { inlineBudget = DEFAULT_INLINE_BUDGET, mode = "pure", namespaceDescriptions } = {},
+  rawTools: any[],
+  { inlineBudget = DEFAULT_INLINE_BUDGET, mode = "pure", namespaceDescriptions }: { inlineBudget?: number; mode?: string; namespaceDescriptions?: unknown } = {},
 ) {
   const nsDescMap = normalizeNamespaceDescriptionsMap(namespaceDescriptions);
   const entries = [];
@@ -339,16 +339,30 @@ function isBuiltInSelfAssertingTool(entry) {
  * plugin permissions, and cancelling in-flight calls when the cell ends.
  */
 export function createReplToolBridge(
-  catalog,
-  toolCtx,
-  { signal, calls, attachments, permissionAssert, listMcpServers, namespaceDescriptions } = {},
+  catalog: any,
+  toolCtx: any,
+  {
+    signal,
+    calls,
+    attachments,
+    permissionAssert,
+    listMcpServers,
+    namespaceDescriptions,
+  }: {
+    signal?: AbortSignal;
+    calls?: any[];
+    attachments?: any[];
+    permissionAssert?: (...args: any[]) => Promise<unknown>;
+    listMcpServers?: () => Promise<any>;
+    namespaceDescriptions?: unknown;
+  } = {},
 ) {
   const nsDescMap = normalizeNamespaceDescriptionsMap(namespaceDescriptions);
   const childEntries =
     nsDescMap && typeof catalog.buildChildEntries === "function"
       ? catalog.buildChildEntries(nsDescMap)
       : catalog.childEntries;
-  const activeControllers = new Set();
+  const activeControllers = new Set<AbortController>();
   let mcpNamespacePromise;
 
   function cancelAll() {

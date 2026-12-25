@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
 	DEFAULT_CELL_TIMEOUT_SECONDS,
 	DEFAULT_MAX_LINE_CHARS,
@@ -11,7 +12,7 @@ import {
 	resolveMaxLineChars,
 	resolveMaxViewChars,
 } from "../src/node-repl.ts";
-import { DEFAULT_MAX_MEMORY_MIB } from "../src/repl-memory.ts";
+import { DEFAULT_MAX_MEMORY_MIB } from "../src/shared/repl-memory.ts";
 import { buildCodemodeDescription, buildReplPromptGuidelines } from "../src/prompt.ts";
 
 const TINY_PNG_BASE64 =
@@ -880,7 +881,7 @@ test("Node REPL collapses bare CR progress frames, preserves CRLF & raw spill, a
 
 test("Node REPL fails fast without spawning when child script is missing on disk", async (t) => {
 	const unexpectedExits = [];
-	const missingPath = join(tmpdir(), "pi-repl-missing-dir-does-not-exist", "node-repl-child.mjs");
+	const missingPath = join(tmpdir(), "pi-repl-missing-dir-does-not-exist", "node-repl-child.ts");
 	const { runtime } = createRuntime(t, {
 		childScriptPath: missingPath,
 		onUnexpectedExit: (reason) => unexpectedExits.push(reason),
@@ -1225,4 +1226,58 @@ test("Node REPL preserves raw subprocess streams for spilling and propagates tru
 	assert.doesNotMatch(bigMultiText, /MIDDLE_LINE_125/);
 	assert.match(bigMultiText, /\[Error truncated\. Full output saved to:/);
 	assert.match(readFileSync(bigMultiline.details.fullOutputPath, "utf8"), /MIDDLE_LINE_125/);
+});
+
+test("NodeReplRuntime triggers onOutputWritten on spill and saved image, not on normal cells", async (t) => {
+	let writeCount = 0;
+	const { runtime } = createRuntime(t, {
+		maxViewChars: 200,
+		onOutputWritten: () => {
+			writeCount += 1;
+		},
+	});
+
+	const small = await runtime.execute('console.log("hello");');
+	assert.equal(small.isError, undefined);
+	assert.equal(writeCount, 0);
+
+	const spilled = await runtime.execute('console.log("x".repeat(500));');
+	assert.equal(spilled.details.truncated, true);
+	assert.ok(spilled.details.fullOutputPath);
+	assert.equal(writeCount, 1);
+
+	const imgCell = await runtime.execute(`image(Buffer.from("${TINY_PNG_BASE64}", "base64"));`);
+	assert.equal(imgCell.details.savedImages?.length, 1);
+	assert.equal(writeCount, 2);
+});
+
+test("NodeReplRuntime runs node-repl-child.ts cleanly when installed under node_modules", async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "pi-repl-nm-install-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+
+	const nmSrcDir = join(root, "node_modules", "pi-repl-mode", "src");
+	cpSync(resolve(fileURLToPath(new URL("../src", import.meta.url))), nmSrcDir, { recursive: true });
+	const cwd = join(root, "workspace");
+	mkdirSync(cwd, { recursive: true });
+	writeFileSync(join(cwd, "helper.mjs"), "export const answer = 42;\n");
+
+	const runtime = new NodeReplRuntime({
+		cwd,
+		outputDir: join(root, "out"),
+		childScriptPath: join(nmSrcDir, "node-repl-child.ts"),
+	});
+	t.after(() => runtime.close());
+
+	const first = await runtime.execute('var { answer } = await import("./helper.mjs"); console.log("ans=" + answer);');
+	assert.equal(first.isError, undefined, resultText(first));
+	assert.equal(resultText(first), "ans=42");
+
+	const second = await runtime.execute('console.log("persisted=" + (answer + 1));');
+	assert.equal(second.isError, undefined, resultText(second));
+	assert.equal(resultText(second), "persisted=43");
+
+	const failed = await runtime.execute('throw new Error("nm-boom");');
+	assert.equal(failed.isError, true);
+	assert.match(resultText(failed), /nm-boom/);
+	assert.doesNotMatch(resultText(failed), /ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING|ExperimentalWarning/);
 });

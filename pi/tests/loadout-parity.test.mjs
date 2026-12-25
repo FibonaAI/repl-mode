@@ -13,7 +13,7 @@ import {
 	VENDORED_FILES,
 } from "../scripts/sync-pi-codemode.mjs";
 import { buildFreeformInputDescription } from "../src/freeform.ts";
-import { MODEL_METHODS } from "../src/tools-proxy.mjs";
+import { MODEL_METHODS } from "../src/tools-proxy.ts";
 import { bindModelGlobals } from "../src/vendor/pi-codemode/model-globals.ts";
 import {
 	createReplCodemodeSection,

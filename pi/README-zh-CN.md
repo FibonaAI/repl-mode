@@ -74,7 +74,7 @@ pi install npm:pi-repl-mode
 | `memoryWarningRatio` | `0.8` | 软内存预警阈值，占 `maxMemoryMiB` 的比例（`(0, 1]`）；设为 `0` 或 `null` 关闭预警。 |
 | `allowPackageInstall` | `false` | 是否允许在 `$REPL_ENV` 里安装包。 |
 | `envDir` | `<agentDir>/pi-repl-mode/env` | REPL 包的安装目录。 |
-| `outputDir` | `<agentDir>/pi-repl-mode/outputs/<sessionId>` | 保存长输出和图片的目录。 |
+| `outputDir` | `<agentDir>/pi-repl-mode/outputs/<sessionId>` | 保存长输出和图片的目录。默认目录下的旧会话会自动清理（7 天过期、100 MiB 上限）。 |
 
 ### 命令行参数
 

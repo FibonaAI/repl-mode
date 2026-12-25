@@ -1,24 +1,28 @@
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { finalizeCapturedImages } from "./images.mjs";
+import { finalizeCapturedImages } from "./images.ts";
 import {
   DEFAULT_MAX_LINE_CHARS,
   DEFAULT_MAX_VIEW_CHARS,
-  formatOutputAndErrorView,
+  formatCellTextView,
   formatTimeoutSeconds,
-} from "./output-format.mjs";
-import { buildReplResetNote } from "./prompt.mjs";
+  resolveMaxLineChars as resolveSharedMaxLineChars,
+  resolveMaxViewChars as resolveSharedMaxViewChars,
+} from "./shared/output-format.ts";
+import { buildReplResetNote } from "./prompt.ts";
+import { createChildExitCleanup, killProcessTreeSync } from "./shared/repl-process.ts";
 import {
   checkMemoryWarning,
   memoryLimitReason,
   resolveMaxMemoryMiB,
   resolveMemoryWarningRatio,
   watchReplMemory,
-} from "./repl-memory.mjs";
+  type MemoryWarningInfo,
+} from "./shared/repl-memory.ts";
 
 export { DEFAULT_MAX_LINE_CHARS, DEFAULT_MAX_VIEW_CHARS };
 export const DEFAULT_CELL_TIMEOUT_SECONDS = 300;
@@ -27,46 +31,9 @@ const STARTUP_TIMEOUT_MS = 15_000;
 const MAX_STDERR_TAIL_BYTES = 4096;
 // Bun cannot break synchronous JavaScript on SIGINT, so a cell that ignores the IPC cancel is killed.
 const INTERRUPT_GRACE_MS = 1000;
-const CHILD_SCRIPT_PATH = fileURLToPath(new URL("./bun-repl-child.mjs", import.meta.url));
+const CHILD_SCRIPT_PATH = fileURLToPath(new URL("./bun-repl-child.ts", import.meta.url));
 
-const liveChildPids = new Set();
-let exitHookRegistered = false;
-
-function killProcessTreeSync(pid, signal = "SIGKILL", groupOnly = false) {
-  if (!Number.isInteger(pid) || pid <= 0) return;
-  if (process.platform === "win32") {
-    if (groupOnly) return;
-    try {
-      spawn("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }).unref();
-    } catch {
-      try {
-        process.kill(pid, signal);
-      } catch {
-        /* Already exited. */
-      }
-    }
-    return;
-  }
-  try {
-    process.kill(-pid, signal);
-  } catch {
-    if (groupOnly) return;
-    try {
-      process.kill(pid, signal);
-    } catch {
-      /* Already exited. */
-    }
-  }
-}
-
-function registerExitCleanup() {
-  if (exitHookRegistered) return;
-  exitHookRegistered = true;
-  process.once("exit", () => {
-    for (const pid of liveChildPids) killProcessTreeSync(pid, "SIGKILL");
-    liveChildPids.clear();
-  });
-}
+const { liveChildPids, registerExitCleanup } = createChildExitCleanup("opencode-repl-mode.exit-cleanup");
 
 function shellQuote(value) {
   return `'${String(value).replace(/'/g, "'\\''")}'`;
@@ -100,19 +67,11 @@ export function ensureReplEnvDir(envDir, bunBin) {
 }
 
 export function resolveMaxViewChars(value) {
-  if (value === undefined || value === null) return DEFAULT_MAX_VIEW_CHARS;
-  if (typeof value !== "number" || !Number.isInteger(value) || value <= 0) {
-    throw new TypeError("opencode-repl-mode maxViewChars must be a positive integer");
-  }
-  return value;
+  return resolveSharedMaxViewChars(value, "opencode-repl-mode maxViewChars");
 }
 
 export function resolveMaxLineChars(value) {
-  if (value === undefined || value === null) return DEFAULT_MAX_LINE_CHARS;
-  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
-    throw new TypeError("opencode-repl-mode maxLineChars must be a non-negative integer (0 to disable)");
-  }
-  return value;
+  return resolveSharedMaxLineChars(value, "opencode-repl-mode maxLineChars");
 }
 
 function renderTextOutputs(items) {
@@ -134,29 +93,6 @@ function renderTextOutputs(items) {
   }
   if (hasText && endsWithNewline) out = out.endsWith("\r\n") ? out.slice(0, -2) : out.slice(0, -1);
   return { text: out, hasText };
-}
-
-function formatCellTextView(rawOutput, rawError, outputDir, maxViewChars, maxLineChars, options) {
-  return formatOutputAndErrorView(
-    rawOutput,
-    rawError,
-    maxViewChars,
-    (rawToSpill) => {
-      try {
-        mkdirSync(outputDir, { recursive: true });
-        const spillPath = join(outputDir, `${randomUUID()}.txt`);
-        writeFileSync(spillPath, rawToSpill, { encoding: "utf8", mode: 0o600, flag: "wx" });
-        return { fullOutputPath: spillPath, spillSuffix: `. Full output saved to: ${spillPath}` };
-      } catch (saveErr) {
-        return {
-          fullOutputPath: undefined,
-          spillSuffix: `. Could not save full output: ${saveErr instanceof Error ? saveErr.message : String(saveErr)}`,
-        };
-      }
-    },
-    maxLineChars,
-    options,
-  );
 }
 
 function appendTextSection(existing, section) {
@@ -186,8 +122,70 @@ function formatExitReason(code, signal, stderrTail) {
   return trimmed ? `${detail}: ${trimmed}` : detail;
 }
 
+export interface BunReplRuntimeOptions {
+  cwd?: string;
+  bunBin?: string;
+  childScriptPath?: string;
+  defaultTimeout?: number | null;
+  maxViewChars?: number;
+  maxLineChars?: number;
+  cellsFile?: string;
+  onUnexpectedExit?: (reason: string) => void;
+  onOutputWritten?: () => void;
+  maxMemoryMiB?: number;
+  memoryWarningRatio?: number | null;
+  envDir?: string;
+  outputDir?: string;
+}
+
+export interface BunReplExecuteOptions {
+  id?: string;
+  timeout?: number;
+  maxViewChars?: number;
+  maxLineChars?: number;
+  memoryWarningRatio?: number | null;
+  signal?: AbortSignal;
+  toolBridge?: any;
+  calls?: any[];
+}
+
+interface ActiveCellFinishParams {
+  ok: boolean;
+  error?: string;
+  rawError?: string;
+  errorCappedLines?: number;
+  errorTruncated?: boolean;
+  killChild?: boolean;
+  replResetReason?: string;
+  memoryWarning?: MemoryWarningInfo;
+}
+
 export class BunReplRuntime {
-  constructor(options = {}) {
+  cwd: string;
+  bunBin: string;
+  childScriptPath: string;
+  defaultTimeout: number | null;
+  maxViewChars: number;
+  maxLineChars: number;
+  cellsFile: string | undefined;
+  onUnexpectedExit: ((reason: string) => void) | undefined;
+  onOutputWritten: (() => void) | undefined;
+  maxMemoryMiB: number;
+  memoryWarningRatio: number | null;
+  stopMemoryWatch: (() => void) | undefined;
+  ownedDirs: string[];
+  envDir: string | undefined;
+  outputDir: string;
+  child: ChildProcess | undefined;
+  readyPromise: Promise<unknown> | undefined;
+  stderrTail: string;
+  cellSeq: number;
+  executing: boolean;
+  activeCell: any;
+  syncedCatalog: { toolIdentifiers: unknown; entries: unknown } | undefined;
+  closed: boolean;
+
+  constructor(options: BunReplRuntimeOptions = {}) {
     this.cwd = resolve(options.cwd ?? process.cwd());
     this.bunBin = options.bunBin || process.env.OPENCODE_REPL_BUN_BIN || process.execPath;
     this.childScriptPath = options.childScriptPath ? resolve(options.childScriptPath) : CHILD_SCRIPT_PATH;
@@ -196,8 +194,9 @@ export class BunReplRuntime {
     this.maxLineChars = resolveMaxLineChars(options.maxLineChars);
     this.cellsFile = options.cellsFile ? resolve(options.cellsFile) : undefined;
     this.onUnexpectedExit = options.onUnexpectedExit;
-    this.maxMemoryMiB = resolveMaxMemoryMiB(options.maxMemoryMiB);
-    this.memoryWarningRatio = resolveMemoryWarningRatio(options.memoryWarningRatio);
+    this.onOutputWritten = options.onOutputWritten;
+    this.maxMemoryMiB = resolveMaxMemoryMiB(options.maxMemoryMiB, "opencode-repl-mode maxMemoryMiB");
+    this.memoryWarningRatio = resolveMemoryWarningRatio(options.memoryWarningRatio, "opencode-repl-mode memoryWarningRatio");
     this.stopMemoryWatch = undefined;
     this.ownedDirs = [];
 
@@ -238,7 +237,7 @@ export class BunReplRuntime {
     }
   }
 
-  _killChild(child, signal = "SIGKILL") {
+  _killChild(child?: ChildProcess, signal: NodeJS.Signals = "SIGKILL") {
     const target = child ?? this.child;
     if (!target) return;
     if (this.child === target) {
@@ -274,7 +273,7 @@ export class BunReplRuntime {
     this.stderrTail = "";
     this.syncedCatalog = undefined;
 
-    const childEnv = {
+    const childEnv: NodeJS.ProcessEnv = {
       ...process.env,
       BUN_BE_BUN: "1",
     };
@@ -325,7 +324,7 @@ export class BunReplRuntime {
       this.stderrTail = (this.stderrTail + chunk).slice(-MAX_STDERR_TAIL_BYTES);
     });
 
-    child.on("message", (raw) => {
+    child.on("message", (raw: any) => {
       if (!raw || typeof raw !== "object") return;
       if (raw.type === "ready") {
         if (!readySettled) {
@@ -489,7 +488,7 @@ export class BunReplRuntime {
     }
   }
 
-  async execute(code, options = {}) {
+  async execute(code: unknown, options: BunReplExecuteOptions = {}) {
     const id = options.id || randomUUID();
     const startedAt = new Date().toISOString();
 
@@ -524,7 +523,7 @@ export class BunReplRuntime {
     const memoryWarningRatio =
       options.memoryWarningRatio === undefined
         ? this.memoryWarningRatio
-        : resolveMemoryWarningRatio(options.memoryWarningRatio);
+        : resolveMemoryWarningRatio(options.memoryWarningRatio, "opencode-repl-mode memoryWarningRatio");
     const timeoutSeconds =
       typeof options.timeout === "number" && Number.isFinite(options.timeout) && options.timeout > 0
         ? options.timeout
@@ -610,7 +609,7 @@ export class BunReplRuntime {
         aborted: false,
         timedOut: false,
         interrupt: undefined,
-        finish: ({ ok, error, rawError, errorCappedLines, errorTruncated, killChild, replResetReason, memoryWarning }) => {
+        finish: ({ ok, error, rawError, errorCappedLines, errorTruncated, killChild, replResetReason, memoryWarning }: ActiveCellFinishParams) => {
           if (active.settled) return;
           active.settled = true;
           if (timer !== undefined) clearTimeout(timer);
@@ -647,6 +646,13 @@ export class BunReplRuntime {
                 }
               : undefined,
           );
+          if (fullOutputPath || finalizedImages.savedPaths.length > 0) {
+            try {
+              this.onOutputWritten?.();
+            } catch {
+              /* Best-effort cleanup trigger must not break cell result rendering. */
+            }
+          }
           let combinedText = outputText;
           if (finalizedImages.notes.length > 0) {
             combinedText = appendTextSection(combinedText, finalizedImages.notes.join("\n"));
@@ -787,7 +793,7 @@ export class BunReplRuntime {
           /* ignore */
         }
       }
-      await new Promise((resolveClose) => {
+      await new Promise<void>((resolveClose) => {
         if (child.exitCode !== null || child.signalCode !== null) {
           resolveClose();
           return;

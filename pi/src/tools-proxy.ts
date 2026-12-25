@@ -1,18 +1,51 @@
 import { comparableName } from "./vendor/pi-codemode/names.js";
 
-export const EMPTY_FROZEN_TOOLS = Object.freeze([]);
-export const segmentsOf = (name) => name.split("__").map(comparableName);
+export interface AllToolSummary {
+	readonly name: string;
+	readonly description: string;
+}
+
+export interface PendingNamespaceEntry {
+	readonly name: string;
+	readonly segments: readonly string[];
+}
+
+export interface ToolProxySpan {
+	settled: boolean;
+	toolIdentifiers: readonly string[];
+	toolSegments: readonly (readonly string[])[];
+	toolNameSet: ReadonlySet<string>;
+	allTools: readonly AllToolSummary[];
+	pendingNamespaces: readonly PendingNamespaceEntry[];
+	namespaceCache: Map<string, unknown>;
+	callers: Map<string, (args?: Record<string, unknown>) => Promise<unknown>>;
+}
+
+export type HostCallPayload =
+	| { kind: "tool"; name: string; args: unknown }
+	| { kind: "model"; name: string; args: unknown[] }
+	| { kind: "discover"; global: string; args: unknown[] };
+
+export const EMPTY_FROZEN_TOOLS: readonly AllToolSummary[] = Object.freeze([]);
+export const segmentsOf = (name: string): string[] => name.split("__").map(comparableName);
 export const MODEL_METHODS = Object.freeze([
 	"getModelsOfType",
 	"getAvailableOfType",
 	"getModelOfType",
 	"classify",
 	"generateImages",
-]);
-const DISCOVERY_GLOBALS = ["api", "searchTools", "describeTool", "describeNamespace"];
-const startsWithSegments = (segments, start) => start.every((segment, index) => segments[index] === segment);
+] as const);
+const DISCOVERY_GLOBALS = ["api", "searchTools", "describeTool", "describeNamespace"] as const;
+const startsWithSegments = (segments: readonly string[], start: readonly string[]): boolean =>
+	start.every((segment, index) => segments[index] === segment);
 
-function missingToolError(property, names, label = "tools", apiPrefix = "", hasPending = false) {
+function missingToolError(
+	property: string,
+	names: readonly string[],
+	label = "tools",
+	apiPrefix = "",
+	hasPending = false,
+): TypeError {
 	const wanted = comparableName(property);
 	const exact = names.filter((name) => comparableName(name) === wanted);
 	const close =
@@ -43,7 +76,24 @@ function missingToolError(property, names, label = "tools", apiPrefix = "", hasP
  * case/punctuation-insensitive members, falls back to sub-namespaces/pending namespaces,
  * and throws a helpful TypeError naming close matches otherwise.
  */
-function resolveGuardedMember(property, { names, lookupExact, fallback, label, apiPrefix, hasPending }) {
+function resolveGuardedMember(
+	property: string,
+	{
+		names,
+		lookupExact,
+		fallback,
+		label,
+		apiPrefix = "",
+		hasPending = false,
+	}: {
+		names: readonly string[];
+		lookupExact: (name: string) => unknown;
+		fallback: (prop: string) => unknown;
+		label: string;
+		apiPrefix?: string;
+		hasPending?: boolean;
+	},
+): unknown {
 	const direct = lookupExact(property);
 	if (direct !== undefined) return direct;
 	const wanted = comparableName(property);
@@ -58,11 +108,22 @@ function resolveGuardedMember(property, { names, lookupExact, fallback, label, a
  * Define `tools`, `models`, `ALL_TOOLS`, `api`, `searchTools`, `describeTool`, and `describeNamespace`
  * on a REPL context, wired to the active cell span and IPC host bridge.
  */
-export function defineToolGlobals(context, { getSpan, requireActiveBridge, invokeHost }) {
-	function getToolCaller(span, name) {
+export function defineToolGlobals<TSpan extends ToolProxySpan>(
+	context: Record<string, unknown>,
+	{
+		getSpan,
+		requireActiveBridge,
+		invokeHost,
+	}: {
+		getSpan: () => TSpan | undefined;
+		requireActiveBridge: (callerName: string) => TSpan;
+		invokeHost: (span: TSpan, payload: HostCallPayload) => Promise<unknown>;
+	},
+): void {
+	function getToolCaller(span: TSpan, name: string): (args?: Record<string, unknown>) => Promise<unknown> {
 		let fn = span.callers.get(name);
 		if (!fn) {
-			fn = async (args = {}) => {
+			fn = async (args: Record<string, unknown> = {}) => {
 				if (span.settled) {
 					throw new Error("Node REPL cell has already finished; tool calls cannot run outside an active cell");
 				}
@@ -73,11 +134,11 @@ export function defineToolGlobals(context, { getSpan, requireActiveBridge, invok
 		return fn;
 	}
 
-	function pendingOf(span, prefix) {
+	function pendingOf(span: TSpan, prefix: string): unknown {
 		const pendingNamespaces = span.pendingNamespaces;
 		if (pendingNamespaces.length === 0) return undefined;
 		const segments = segmentsOf(prefix);
-		let under;
+		let under: PendingNamespaceEntry | undefined;
 		for (const namespace of pendingNamespaces) {
 			const below = segments.length > namespace.segments.length && startsWithSegments(segments, namespace.segments);
 			if (below && (under === undefined || namespace.segments.length > under.segments.length)) under = namespace;
@@ -86,7 +147,7 @@ export function defineToolGlobals(context, { getSpan, requireActiveBridge, invok
 			return undefined;
 		}
 		const label = `tools.${prefix}`;
-		const target =
+		const target: (args?: Record<string, unknown>) => unknown =
 			under === undefined
 				? () => {}
 				: getToolCaller(span, [under.name, ...prefix.split("__").slice(under.segments.length)].join("__"));
@@ -105,10 +166,10 @@ export function defineToolGlobals(context, { getSpan, requireActiveBridge, invok
 		});
 	}
 
-	function namespaceOf(span, prefix) {
+	function namespaceOf(span: TSpan, prefix: string): unknown {
 		if (span.namespaceCache.has(prefix)) return span.namespaceCache.get(prefix);
 		const members = () => {};
-		const keys = [];
+		const keys: string[] = [];
 		const segments = segmentsOf(prefix);
 		span.toolIdentifiers.forEach((name, index) => {
 			if (span.toolSegments[index].length <= segments.length || !startsWithSegments(span.toolSegments[index], segments)) return;
@@ -150,7 +211,7 @@ export function defineToolGlobals(context, { getSpan, requireActiveBridge, invok
 		return value;
 	}
 
-	const toolsProxy = new Proxy(Object.create(null), {
+	const toolsProxy: Record<string, unknown> = new Proxy(Object.create(null) as Record<string, unknown>, {
 		get(_target, property) {
 			if (typeof property !== "string" || property === "then" || property === "toJSON") return undefined;
 			if (property in Object.prototype) return Reflect.get(Object.prototype, property);
@@ -173,7 +234,7 @@ export function defineToolGlobals(context, { getSpan, requireActiveBridge, invok
 			const span = getSpan();
 			return span && !span.settled ? [...span.toolIdentifiers] : [];
 		},
-		getOwnPropertyDescriptor(_target, property) {
+		getOwnPropertyDescriptor(_target, property): PropertyDescriptor | undefined {
 			if (typeof property !== "string") return undefined;
 			const span = getSpan();
 			if (!span || span.settled || !span.toolNameSet.has(property)) return undefined;
@@ -182,14 +243,15 @@ export function defineToolGlobals(context, { getSpan, requireActiveBridge, invok
 	});
 
 	// A saved method can be reused in later cells. Resolve the active span at call time.
-	const models = Object.create(null);
+	const models: Record<string, (...args: unknown[]) => Promise<unknown>> = Object.create(null);
 	for (const name of MODEL_METHODS) {
-		models[name] = async (...args) => invokeHost(requireActiveBridge(`models.${name}()`), { kind: "model", name, args });
+		models[name] = async (...args: unknown[]) =>
+			invokeHost(requireActiveBridge(`models.${name}()`), { kind: "model", name, args });
 	}
 	const modelProxy = new Proxy(Object.freeze(models), {
 		get(target, property) {
 			if (typeof property !== "string" || property === "then" || property === "toJSON" || property in Object.prototype) {
-				return target[property];
+				return Reflect.get(target, property);
 			}
 			return resolveGuardedMember(property, {
 				names: MODEL_METHODS,
@@ -200,11 +262,12 @@ export function defineToolGlobals(context, { getSpan, requireActiveBridge, invok
 		},
 	});
 
-	const discoveryDescriptors = Object.fromEntries(
+	const discoveryDescriptors: PropertyDescriptorMap = Object.fromEntries(
 		DISCOVERY_GLOBALS.map((name) => [
 			name,
 			{
-				value: (...args) => invokeHost(requireActiveBridge(`${name}()`), { kind: "discover", global: name, args }),
+				value: (...args: unknown[]) =>
+					invokeHost(requireActiveBridge(`${name}()`), { kind: "discover", global: name, args }),
 				enumerable: true,
 				configurable: true,
 			},

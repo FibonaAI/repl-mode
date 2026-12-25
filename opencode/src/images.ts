@@ -27,7 +27,7 @@ function toBuffer(raw) {
  * OpenCode v2 native file content blocks (`{ type: "file", uri, mime, name }`),
  * matching OpenCode's ReadTool media format.
  */
-export function finalizeCapturedImages(capturedImages, { outputDir } = {}) {
+export function finalizeCapturedImages(capturedImages: any[], { outputDir }: { outputDir?: string } = {}) {
   const blocks = [];
   const notes = [];
   const savedPaths = [];

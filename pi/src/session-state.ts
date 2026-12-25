@@ -2,6 +2,7 @@ import { statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { NodeReplRuntime } from "./node-repl.ts";
+import type { OutputDirLease } from "./shared/output-cleanup.ts";
 import { CODEMODE_TOOL_NAME, REPL_RESET_MESSAGE_TYPE } from "./prompt.ts";
 
 const RELOAD_HANDOFF_KEY = Symbol.for("pi-repl-mode.reload-handoff");
@@ -10,12 +11,15 @@ const RELOAD_HANDOFF_TTL_MS = 10_000;
 /** Runtime source files fingerprinted before adopting a live REPL child across `/reload`. */
 const RUNTIME_SOURCE_PATHS = [
 	fileURLToPath(new URL("./node-repl.ts", import.meta.url)),
-	fileURLToPath(new URL("./node-repl-child.mjs", import.meta.url)),
-	fileURLToPath(new URL("./tools-proxy.mjs", import.meta.url)),
+	fileURLToPath(new URL("./node-repl-child.ts", import.meta.url)),
+	fileURLToPath(new URL("./tools-proxy.ts", import.meta.url)),
+	fileURLToPath(new URL("./shared/repl-child-helpers.ts", import.meta.url)),
+	fileURLToPath(new URL("./shared/repl-process.ts", import.meta.url)),
 	fileURLToPath(new URL("./vendor/pi-codemode/names.js", import.meta.url)),
-	fileURLToPath(new URL("./repl-memory.ts", import.meta.url)),
+	fileURLToPath(new URL("./shared/repl-memory.ts", import.meta.url)),
 	fileURLToPath(new URL("./images.ts", import.meta.url)),
-	fileURLToPath(new URL("./output-format.mjs", import.meta.url)),
+	fileURLToPath(new URL("./shared/output-format.ts", import.meta.url)),
+	fileURLToPath(new URL("./shared/output-cleanup.ts", import.meta.url)),
 ];
 
 export interface ReloadHandoffEntry {
@@ -24,6 +28,7 @@ export interface ReloadHandoffEntry {
 	envDir: string | undefined;
 	outputDir: string;
 	defaultTimeout: number;
+	outputLease?: OutputDirLease;
 	fingerprint: string;
 	timer: ReturnType<typeof setTimeout>;
 }
@@ -64,14 +69,16 @@ export function storeReloadHandoff(
 		runtime: NodeReplRuntime;
 		cwd: string;
 		defaultTimeout: number;
+		outputLease?: OutputDirLease;
 	},
 ): void {
 	const map = getReloadHandoffMap();
-	const { runtime, cwd, defaultTimeout } = params;
+	const { runtime, cwd, defaultTimeout, outputLease } = params;
 	const timer = setTimeout(() => {
 		const pending = map.get(sessionId);
 		if (pending?.runtime === runtime) {
 			map.delete(sessionId);
+			outputLease?.release();
 			runtime.close();
 		}
 	}, RELOAD_HANDOFF_TTL_MS);
@@ -83,6 +90,7 @@ export function storeReloadHandoff(
 		envDir: runtime.envDir,
 		outputDir: runtime.outputDir,
 		defaultTimeout,
+		outputLease,
 		fingerprint: getRuntimeFingerprint(),
 		timer,
 	});

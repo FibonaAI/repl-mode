@@ -6,12 +6,11 @@ import {
 	resolveMemoryWarningRatio,
 	watchReplMemory,
 	type MemoryWarningInfo,
-} from "./repl-memory.ts";
-import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+} from "./shared/repl-memory.ts";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { dirname, join, resolve, sep } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type { ImageContent, TextContent, Usage } from "@earendil-works/pi-ai";
 import type { DiscoveryGlobal, ReplNestedCallRecord, ReplToolBridge } from "./bridge.ts";
 import {
@@ -22,10 +21,13 @@ import {
 import {
 	DEFAULT_MAX_LINE_CHARS,
 	DEFAULT_MAX_VIEW_CHARS,
-	formatOutputAndErrorView,
+	formatCellTextView,
 	formatTimeoutSeconds,
-	type FormatOutputAndErrorOptions,
-} from "./output-format.mjs";
+	resolveMaxLineChars as resolveSharedMaxLineChars,
+	resolveMaxViewChars as resolveSharedMaxViewChars,
+} from "./shared/output-format.ts";
+import { buildReplResetNote } from "./prompt.ts";
+import { createChildExitCleanup, killProcessTreeSync } from "./shared/repl-process.ts";
 
 export { DEFAULT_MAX_LINE_CHARS, DEFAULT_MAX_VIEW_CHARS };
 export const DEFAULT_CELL_TIMEOUT_SECONDS = 300;
@@ -33,7 +35,59 @@ const MAX_TIMER_MS = 2_147_483_647;
 const MAX_STDERR_TAIL_BYTES = 4096;
 const INTERRUPT_IPC_GRACE_MS = 150;
 const INTERRUPT_SIGINT_GRACE_MS = 1000;
-const CHILD_SCRIPT_PATH = fileURLToPath(new URL("./node-repl-child.mjs", import.meta.url));
+const CHILD_SCRIPT_PATH = fileURLToPath(new URL("./node-repl-child.ts", import.meta.url));
+const NODE_MODULES_SEGMENT_RE = /(?:^|[\\/])node_modules(?:[\\/]|$)/;
+
+/**
+ * Node.js blocks built-in TypeScript stripping for files located under `node_modules/`
+ * (`ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`). When `pi-repl-mode` is installed via npm,
+ * preload a scoped `registerHooks` loader limited strictly to the package's own `src/` directory.
+ */
+function buildNodeModulesTsLoaderImportUrl(scriptPath: string): string | undefined {
+	if (!scriptPath.endsWith(".ts")) return undefined;
+	let realPath = scriptPath;
+	try {
+		realPath = realpathSync(scriptPath);
+	} catch {
+		/* Caller checks script existence; fall back to lexical path. */
+	}
+	if (!NODE_MODULES_SEGMENT_RE.test(scriptPath) && !NODE_MODULES_SEGMENT_RE.test(realPath)) {
+		return undefined;
+	}
+	const isWin = process.platform === "win32";
+	const normalizeUrlPrefix = (dirPath: string): string => {
+		const url = pathToFileURL(dirPath.endsWith(sep) ? dirPath : `${dirPath}${sep}`).href;
+		return isWin ? url.toLowerCase() : url;
+	};
+	const roots = [...new Set([normalizeUrlPrefix(dirname(scriptPath)), normalizeUrlPrefix(dirname(realPath))])];
+	const loaderSource = [
+		'import { readFileSync } from "node:fs";',
+		'import { registerHooks, stripTypeScriptTypes } from "node:module";',
+		'import { fileURLToPath } from "node:url";',
+		`const roots = ${JSON.stringify(roots)};`,
+		`const isWin = ${JSON.stringify(isWin)};`,
+		"const origEmitWarning = process.emitWarning;",
+		"registerHooks({",
+		"  load(url, context, nextLoad) {",
+		"    const cmp = isWin ? url.toLowerCase() : url;",
+		'    if (cmp.endsWith(".ts") && roots.some((r) => cmp.startsWith(r))) {',
+		'      const source = readFileSync(fileURLToPath(url), "utf8");',
+		"      process.emitWarning = function (warning, ...rest) {",
+		'        if (typeof warning === "string" && warning.includes("stripTypeScriptTypes")) return;',
+		"        return origEmitWarning.call(this, warning, ...rest);",
+		"      };",
+		"      try {",
+		'        return { format: "module", shortCircuit: true, source: stripTypeScriptTypes(source, { mode: "strip", sourceUrl: url }) };',
+		"      } finally {",
+		"        process.emitWarning = origEmitWarning;",
+		"      }",
+		"    }",
+		"    return nextLoad(url, context);",
+		"  },",
+		"});",
+	].join("\n");
+	return `data:text/javascript;base64,${Buffer.from(loaderSource, "utf8").toString("base64")}`;
+}
 
 function missingChildScriptMessage(scriptPath: string): string {
 	return `Cannot start the Node.js REPL because the extension's REPL script is no longer present at ${scriptPath} (the package was likely upgraded, moved, or uninstalled while this Pi session was running). Do not retry \`codemode\`; reload extensions with \`/reload\` or restart Pi to restore it.`;
@@ -80,7 +134,9 @@ export interface NodeReplRuntimeOptions {
 	maxLineChars?: number;
 	/** Called when the REPL child process exits unexpectedly while idle between cells. */
 	onUnexpectedExit?: (reason: string) => void;
-	/** Optional override for the child REPL entrypoint script path (defaults to the bundled `node-repl-child.mjs`). */
+	/** Called best-effort when a cell writes a spill file or saved image to `outputDir`. */
+	onOutputWritten?: () => void;
+	/** Optional override for the child REPL entrypoint script path (defaults to the bundled `node-repl-child.ts`). */
 	childScriptPath?: string;
 }
 
@@ -146,103 +202,14 @@ type ChildMessage =
 			errorTruncated?: boolean;
 	  };
 
-const EXIT_CLEANUP_KEY = Symbol.for("pi-repl-mode.exit-cleanup");
-
-interface ExitCleanupState {
-	liveChildPids: Set<number>;
-	registered: boolean;
-}
-
-function getExitCleanupState(): ExitCleanupState {
-	const store = globalThis as Record<symbol, ExitCleanupState | undefined>;
-	let state = store[EXIT_CLEANUP_KEY];
-	if (!state) {
-		state = { liveChildPids: new Set(), registered: false };
-		store[EXIT_CLEANUP_KEY] = state;
-	}
-	return state;
-}
-
-const liveChildPids = getExitCleanupState().liveChildPids;
-
-function killProcessTreeSync(pid: number, signal: NodeJS.Signals = "SIGKILL", groupOnly = false): void {
-	if (!Number.isInteger(pid) || pid <= 0) return;
-	if (process.platform === "win32") {
-		if (groupOnly) return;
-		try {
-			spawn("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }).unref();
-		} catch {
-			try {
-				process.kill(pid, signal);
-			} catch {
-				/* Already exited. */
-			}
-		}
-		return;
-	}
-	try {
-		process.kill(-pid, signal);
-	} catch {
-		if (groupOnly) return;
-		try {
-			process.kill(pid, signal);
-		} catch {
-			/* Already exited. */
-		}
-	}
-}
-
-function registerExitCleanup(): void {
-	const state = getExitCleanupState();
-	if (state.registered) return;
-	state.registered = true;
-	process.once("exit", () => {
-		for (const pid of state.liveChildPids) killProcessTreeSync(pid, "SIGKILL");
-		state.liveChildPids.clear();
-	});
-}
+const { liveChildPids, registerExitCleanup } = createChildExitCleanup("pi-repl-mode.exit-cleanup");
 
 export function resolveMaxViewChars(value: unknown): number {
-	if (value === undefined || value === null) return DEFAULT_MAX_VIEW_CHARS;
-	if (typeof value !== "number" || !Number.isInteger(value) || value <= 0) {
-		throw new TypeError("replMode.maxViewChars must be a positive integer");
-	}
-	return value;
+	return resolveSharedMaxViewChars(value, "replMode.maxViewChars");
 }
 
 export function resolveMaxLineChars(value: unknown): number {
-	if (value === undefined || value === null) return DEFAULT_MAX_LINE_CHARS;
-	if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
-		throw new TypeError("replMode.maxLineChars must be a non-negative integer (0 to disable)");
-	}
-	return value;
-}
-
-function formatCellTextView(
-	rawOutput: string,
-	rawError: string,
-	outputDir: string,
-	maxViewChars: number,
-	maxLineChars: number,
-	options?: FormatOutputAndErrorOptions,
-): { outputText: string; errorText: string; truncated: boolean; fullOutputPath: string | undefined } {
-	return formatOutputAndErrorView(
-		rawOutput,
-		rawError,
-		maxViewChars,
-		(rawToSpill) => {
-			try {
-				mkdirSync(outputDir, { recursive: true });
-				const spillPath = join(outputDir, `pi-repl-${randomUUID()}.txt`);
-				writeFileSync(spillPath, rawToSpill, { mode: 0o600, flag: "wx" });
-				return { fullOutputPath: spillPath, spillSuffix: `. Full output saved to: ${spillPath}` };
-			} catch (saveErr) {
-				return { fullOutputPath: undefined, spillSuffix: `. Could not save full output: ${formatReplError(saveErr)}` };
-			}
-		},
-		maxLineChars,
-		options,
-	);
+	return resolveSharedMaxLineChars(value, "replMode.maxLineChars");
 }
 
 function resolveTimeoutMs(value: number | null | undefined, fallbackSeconds: number | null): number | null {
@@ -357,6 +324,7 @@ export class NodeReplRuntime {
 	private readonly _ownsOutputDir: boolean;
 	private readonly _childScriptPath: string;
 	private _onUnexpectedExit?: (reason: string) => void;
+	private _onOutputWritten?: () => void;
 	private _child: ChildProcess | undefined;
 	private _childStderrTail = "";
 	private _activeCell: ActiveCell | undefined;
@@ -365,8 +333,8 @@ export class NodeReplRuntime {
 	private _syncedCatalogId: number | undefined;
 
 	constructor(options: NodeReplRuntimeOptions = {}) {
-		this.maxMemoryMiB = resolveMaxMemoryMiB(options.maxMemoryMiB);
-		this.memoryWarningRatio = resolveMemoryWarningRatio(options.memoryWarningRatio);
+		this.maxMemoryMiB = resolveMaxMemoryMiB(options.maxMemoryMiB, "replMode.maxMemoryMiB");
+		this.memoryWarningRatio = resolveMemoryWarningRatio(options.memoryWarningRatio, "replMode.memoryWarningRatio");
 		this.cwd = resolve(options.cwd ?? process.cwd());
 		this._ownsOutputDir = !options.outputDir;
 		this.outputDir = options.outputDir ? resolve(options.outputDir) : mkdtempSync(join(tmpdir(), "pi-repl-out-"));
@@ -385,6 +353,7 @@ export class NodeReplRuntime {
 		this.maxLineChars = resolveMaxLineChars(options.maxLineChars);
 		this._childScriptPath = options.childScriptPath ? resolve(options.childScriptPath) : CHILD_SCRIPT_PATH;
 		this._onUnexpectedExit = options.onUnexpectedExit;
+		this._onOutputWritten = options.onOutputWritten;
 		registerExitCleanup();
 	}
 
@@ -405,6 +374,11 @@ export class NodeReplRuntime {
 		this._onUnexpectedExit = handler;
 	}
 
+	/** Rebind the output-written callback (used when a reloaded extension adopts a live runtime). */
+	setOnOutputWritten(handler?: () => void): void {
+		this._onOutputWritten = handler;
+	}
+
 	private _hasLiveChild(): boolean {
 		return Boolean(this._child && this._child.exitCode === null && this._child.signalCode === null && this._child.connected);
 	}
@@ -412,7 +386,12 @@ export class NodeReplRuntime {
 	private _ensureChild(): ChildProcess {
 		if (this.closed) throw new Error("Node REPL runtime is closed");
 		if (this._hasLiveChild()) return this._child!;
-		const childArgs = this.envDir ? [this._childScriptPath, this.envDir] : [this._childScriptPath];
+		const loaderImportUrl = buildNodeModulesTsLoaderImportUrl(this._childScriptPath);
+		const childArgs = [
+			...(loaderImportUrl ? ["--import", loaderImportUrl] : []),
+			this._childScriptPath,
+			...(this.envDir ? [this.envDir] : []),
+		];
 		const childEnv: NodeJS.ProcessEnv = { ...process.env };
 		if (this.envDir) {
 			childEnv.REPL_ENV = this.envDir;
@@ -660,7 +639,7 @@ export class NodeReplRuntime {
 		const memoryWarningRatio =
 			options.memoryWarningRatio === undefined
 				? this.memoryWarningRatio
-				: resolveMemoryWarningRatio(options.memoryWarningRatio);
+				: resolveMemoryWarningRatio(options.memoryWarningRatio, "replMode.memoryWarningRatio");
 		const { signal, toolBridge, imageOptions } = options;
 		const calls = options.calls ?? toolBridge?.getCalls() ?? [];
 
@@ -734,9 +713,7 @@ export class NodeReplRuntime {
 							const callsSnapshot = currentCalls.map((call) => ({ ...call }));
 
 							const ordered: CapturedOutputItem[] = [...active.outputs];
-							const resetNote = replResetReason
-								? `[REPL state reset: ${replResetReason}. Previous in-memory variables, functions, and imports were cleared; a fresh Node.js REPL process will start on the next call.]`
-								: "";
+							const resetNote = replResetReason ? buildReplResetNote(replResetReason) : "";
 							const resultError = ok ? undefined : (error ?? "Unknown error");
 							const callNote =
 								resultError !== undefined && callsSnapshot.length > 0
@@ -776,7 +753,16 @@ export class NodeReplRuntime {
 											preTruncatedError: errorTruncated,
 										}
 									: undefined,
+								"pi-repl-",
 							);
+
+							if (fullOutputPath || finalizedImages.savedImages.length > 0) {
+								try {
+									this._onOutputWritten?.();
+								} catch {
+									/* Best-effort cleanup trigger must not break cell result rendering. */
+								}
+							}
 
 							const textSections: string[] = [];
 							if (capturedText) textSections.push(capturedText);

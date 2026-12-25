@@ -1,17 +1,19 @@
 import { homedir } from "node:os";
+import type { Plugin } from "@opencode/plugin";
 import { join, resolve } from "node:path";
 import {
   buildReplToolCatalogSync,
   createReplToolBridge,
   initEffectSchema,
-} from "./bridge.mjs";
+} from "./bridge.ts";
 import {
   BunReplRuntime,
   DEFAULT_CELL_TIMEOUT_SECONDS,
   ensureReplEnvDir,
   resolveMaxLineChars,
   resolveMaxViewChars,
-} from "./bun-repl.mjs";
+} from "./bun-repl.ts";
+import { createOutputDirLease, type OutputDirLease, scheduleOutputCleanup } from "./shared/output-cleanup.ts";
 import {
   buildCodemodeDescription,
   buildReplMemoryWarningNotice,
@@ -19,8 +21,8 @@ import {
   buildReplSystemPrompt,
   CODEMODE_TOOL_NAME,
   REPL_COMPACTION_NOTICE,
-} from "./prompt.mjs";
-import { resolveMaxMemoryMiB, resolveMemoryWarningRatio } from "./repl-memory.mjs";
+} from "./prompt.ts";
+import { resolveMaxMemoryMiB, resolveMemoryWarningRatio } from "./shared/repl-memory.ts";
 
 export { CODEMODE_TOOL_NAME };
 export const REPL_DATA_DIR_NAME = "opencode-repl-mode";
@@ -41,9 +43,13 @@ export function getDefaultReplEnvDir() {
   return join(getDefaultDataDir(), "env");
 }
 
+export function getDefaultReplOutputsRoot() {
+  return join(getDefaultDataDir(), "outputs");
+}
+
 export function getDefaultReplOutputDir(sessionId) {
   const safeId = String(sessionId || "session").replace(/[^A-Za-z0-9_.-]/g, "_");
-  return join(getDefaultDataDir(), "outputs", safeId);
+  return join(getDefaultReplOutputsRoot(), safeId);
 }
 
 function readChoice(value, allowed, fallback, key) {
@@ -55,12 +61,33 @@ function readChoice(value, allowed, fallback, key) {
   return normalized;
 }
 
-export function normalizeOptions(defaults = {}, runtimeOptions = {}) {
+export interface ReplModePluginOptions {
+  mode?: unknown;
+  toolProtocol?: unknown;
+  maxMemoryMiB?: unknown;
+  memoryWarningRatio?: unknown;
+  maxViewChars?: unknown;
+  maxLineChars?: unknown;
+  allowPackageInstall?: unknown;
+  defaultTimeout?: unknown;
+  inlineBudget?: unknown;
+  envDir?: unknown;
+  outputDir?: unknown;
+  cellsFile?: unknown;
+  bunBin?: unknown;
+  excludeTools?: unknown;
+  keepTopLevelTools?: unknown;
+}
+
+export function normalizeOptions(
+  defaults: ReplModePluginOptions = {},
+  runtimeOptions: ReplModePluginOptions = {},
+) {
   const merged = { ...defaults, ...(runtimeOptions && typeof runtimeOptions === "object" ? runtimeOptions : {}) };
   const mode = readChoice(merged.mode, MODES, "pure", "mode");
   const toolProtocol = readChoice(merged.toolProtocol, TOOL_PROTOCOLS, "json", "toolProtocol");
-  const maxMemoryMiB = resolveMaxMemoryMiB(merged.maxMemoryMiB);
-  const memoryWarningRatio = resolveMemoryWarningRatio(merged.memoryWarningRatio);
+  const maxMemoryMiB = resolveMaxMemoryMiB(merged.maxMemoryMiB, "opencode-repl-mode maxMemoryMiB");
+  const memoryWarningRatio = resolveMemoryWarningRatio(merged.memoryWarningRatio, "opencode-repl-mode memoryWarningRatio");
   const maxViewChars = resolveMaxViewChars(merged.maxViewChars);
   const maxLineChars = resolveMaxLineChars(merged.maxLineChars);
   const allowPackageInstall = Boolean(merged.allowPackageInstall);
@@ -251,10 +278,10 @@ function findLastUserMessageIndex(messages) {
  * Create an OpenCode v2 plugin replacing built-in stateless Code Mode (`execute`)
  * with a persistent, process-isolated Bun REPL (`codemode`).
  */
-export function createReplModePlugin(defaultOptions = {}) {
+export function createReplModePlugin(defaultOptions: ReplModePluginOptions = {}): Plugin.Plugin {
   return {
     id: "opencode-repl-mode",
-    async setup(ctx) {
+    async setup(ctx: Plugin.Context) {
       await initEffectSchema();
 
       const opts = normalizeOptions(defaultOptions, ctx?.options);
@@ -274,6 +301,7 @@ export function createReplModePlugin(defaultOptions = {}) {
       const catalogsByTag = new Map();
       const catalogNamespaceDescriptions = new WeakMap();
       const sessions = new Map();
+      let outputLease: OutputDirLease | undefined;
       let latestCatalog = null;
       let latestNamespaceDescriptions = new Map();
 
@@ -306,6 +334,27 @@ export function createReplModePlugin(defaultOptions = {}) {
         return state;
       }
 
+      function triggerOutputsCleanup(currentSessionId, createLeaseIfMissing = false) {
+        if (opts.outputDir) return;
+        const outputsRoot = getDefaultReplOutputsRoot();
+        const preserveDirs = new Set<string>();
+        if (currentSessionId !== undefined && currentSessionId !== null) {
+          preserveDirs.add(getDefaultReplOutputDir(String(currentSessionId || "default")));
+        }
+        for (const [key, state] of sessions) {
+          preserveDirs.add(state.runtime?.outputDir ?? getDefaultReplOutputDir(key));
+        }
+        if (preserveDirs.size === 0) return;
+        const resolvedRoot = resolve(outputsRoot);
+        if (outputLease && outputLease.rootDir !== resolvedRoot) {
+          outputLease.release();
+          outputLease = undefined;
+        }
+        if (!outputLease) outputLease = createOutputDirLease(resolvedRoot);
+        outputLease.update(preserveDirs, { createIfMissing: createLeaseIfMissing });
+        void scheduleOutputCleanup(outputsRoot, { preserveDirs });
+      }
+
       function ensureSessionRuntime(sessionId) {
         const key = String(sessionId || "default");
         const state = getSessionState(key);
@@ -326,7 +375,11 @@ export function createReplModePlugin(defaultOptions = {}) {
               state.pendingResetReason = reason;
               state.pendingMemoryWarning = undefined;
             },
+            onOutputWritten() {
+              triggerOutputsCleanup(key, true);
+            },
           });
+          triggerOutputsCleanup(key, true);
         }
         return { state, runtime: state.runtime };
       }
@@ -396,7 +449,8 @@ export function createReplModePlugin(defaultOptions = {}) {
           options: {
             codemode: false,
           },
-          async execute(args, toolCtx) {
+          async execute(rawArgs, toolCtx) {
+            const args = rawArgs as { code?: unknown; timeout?: unknown } | undefined;
             if (
               args?.timeout !== undefined &&
               (typeof args.timeout !== "number" || !Number.isFinite(args.timeout) || args.timeout <= 0)
@@ -541,6 +595,11 @@ export function createReplModePlugin(defaultOptions = {}) {
           });
         }
 
+        if (typeof input.sessionID === "string" && input.sessionID) {
+          getSessionState(input.sessionID);
+          triggerOutputsCleanup(input.sessionID);
+        }
+
         // Prefix-cache-safe one-shot reset notice when re-entering a session with prior REPL history
         // or after an idle child process crash.
         if (Array.isArray(input.messages)) {
@@ -625,6 +684,8 @@ export function createReplModePlugin(defaultOptions = {}) {
         }
         sessions.clear();
         await Promise.allSettled(runtimes);
+        outputLease?.release();
+        outputLease = undefined;
       };
     },
   };

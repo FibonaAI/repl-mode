@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,12 +11,13 @@ import {
   DEFAULT_MAX_VIEW_CHARS,
   resolveMaxLineChars,
   resolveMaxViewChars,
-} from "../src/bun-repl.mjs";
-import { DEFAULT_MAX_MEMORY_MIB } from "../src/repl-memory.mjs";
-import { buildCodemodeDescription, buildReplPromptGuidelines } from "../src/prompt.mjs";
-import { buildReplToolCatalogSync, createReplToolBridge } from "../src/bridge.mjs";
-import { buildCatalogState, runCatalogSearch } from "../src/tools-proxy.mjs";
-import { createReplModePlugin, normalizeOptions, replaceBuiltInCodeModeInSystem } from "../src/index.mjs";
+} from "../src/bun-repl.ts";
+import { DEFAULT_MAX_MEMORY_MIB } from "../src/shared/repl-memory.ts";
+import { buildCodemodeDescription, buildReplPromptGuidelines } from "../src/prompt.ts";
+import { buildReplToolCatalogSync, createReplToolBridge } from "../src/bridge.ts";
+import { buildCatalogState, runCatalogSearch } from "../src/tools-proxy.ts";
+import { createReplModePlugin, getDefaultReplOutputsRoot, normalizeOptions, replaceBuiltInCodeModeInSystem } from "../src/index.ts";
+import { resetOutputCleanupThrottle } from "../src/shared/output-cleanup.ts";
 
 const PNG_1X1_BASE64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
@@ -1301,7 +1302,7 @@ test("BunReplRuntime collapses bare CR progress frames, preserves CRLF & raw spi
 
 test("BunReplRuntime fails fast without spawning when child script is missing on disk", async () => {
   const dir = mkdtempSync(join(tmpdir(), "oc-repl-missing-script-"));
-  const missingPath = join(dir, "removed-pkg", "bun-repl-child.mjs");
+  const missingPath = join(dir, "removed-pkg", "bun-repl-child.ts");
   const unexpectedExits = [];
   const runtime = new BunReplRuntime({
     cwd: dir,
@@ -1617,4 +1618,145 @@ test("BunReplRuntime preserves raw subprocess streams for spilling and propagate
     await runtime.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("BunReplRuntime triggers onOutputWritten on spill and saved image, not on normal cells", { skip: !BUN_BIN }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "oc-repl-on-write-"));
+  let writeCount = 0;
+  const runtime = new BunReplRuntime({
+    cwd: dir,
+    bunBin: BUN_BIN,
+    outputDir: join(dir, "out"),
+    maxViewChars: 200,
+    onOutputWritten() {
+      writeCount += 1;
+    },
+  });
+  t.after(async () => {
+    await runtime.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const small = await runtime.execute('console.log("hello");');
+  assert.equal(small.isError, false);
+  assert.equal(writeCount, 0);
+
+  const spilled = await runtime.execute('console.log("x".repeat(500));');
+  assert.equal(spilled.details.truncated, true);
+  assert.ok(spilled.details.fullOutputPath);
+  assert.equal(writeCount, 1);
+
+  const imgCell = await runtime.execute(`image(Buffer.from("${PNG_1X1_BASE64}", "base64"));`);
+  assert.equal(imgCell.details.savedImages?.length, 1);
+  assert.equal(writeCount, 2);
+});
+
+test("createReplModePlugin runs async cleanup on context hook for managed root, preserves active sessions, and skips custom outputDir", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "oc-plugin-cleanup-"));
+  const xdgData = join(root, "xdg-data");
+  mkdirSync(xdgData, { recursive: true });
+  const prevXdg = process.env.XDG_DATA_HOME;
+  process.env.XDG_DATA_HOME = xdgData;
+  t.after(() => {
+    if (prevXdg === undefined) delete process.env.XDG_DATA_HOME;
+    else process.env.XDG_DATA_HOME = prevXdg;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const outputsRoot = getDefaultReplOutputsRoot();
+  resetOutputCleanupThrottle(outputsRoot);
+  const tenDaysAgo = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
+  const staleSibling = join(outputsRoot, "ses_old");
+  const activeResumed = join(outputsRoot, "ses_active");
+  for (const dir of [staleSibling, activeResumed]) {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "spill.txt"), "data");
+    utimesSync(dir, tenDaysAgo, tenDaysAgo);
+  }
+
+  const hooks = new Map();
+  const teardown = await createReplModePlugin().setup({
+    location: { directory: root },
+    options: {},
+    tool: { async transform(fn) { fn({ list: () => [], remove() {}, add() {} }); } },
+    session: { async hook(name, fn) { hooks.set(name, fn); } },
+  });
+  t.after(() => teardown?.());
+
+  hooks.get("context")({ sessionID: "ses_active", system: [], messages: [], tools: {} });
+  const deadline = Date.now() + 3000;
+  while (existsSync(staleSibling) && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.equal(existsSync(staleSibling), false, "stale sibling should be cleaned up asynchronously");
+  assert.equal(existsSync(activeResumed), true, "active resumed session dir must be preserved even if older than TTL");
+
+  const customParent = join(root, "custom-parent");
+  const customSibling = join(customParent, "do_not_touch");
+  mkdirSync(customSibling, { recursive: true });
+  writeFileSync(join(customSibling, "keep.txt"), "keep");
+  utimesSync(customSibling, tenDaysAgo, tenDaysAgo);
+  const customHooks = new Map();
+  const customTeardown = await createReplModePlugin({ outputDir: join(customParent, "my_out") }).setup({
+    location: { directory: root },
+    options: {},
+    tool: { async transform(fn) { fn({ list: () => [], remove() {}, add() {} }); } },
+    session: { async hook(name, fn) { customHooks.set(name, fn); } },
+  });
+  t.after(() => customTeardown?.());
+
+  customHooks.get("context")({ sessionID: "ses_custom", system: [], messages: [], tools: {} });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(existsSync(customSibling), true, "custom outputDir must not touch sibling directories");
+});
+
+test("createReplModePlugin respects cross-process output leases and releases its lease on teardown", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "oc-plugin-lease-"));
+  const xdgData = join(root, "xdg-data");
+  mkdirSync(xdgData, { recursive: true });
+  const prevXdg = process.env.XDG_DATA_HOME;
+  process.env.XDG_DATA_HOME = xdgData;
+  t.after(() => {
+    if (prevXdg === undefined) delete process.env.XDG_DATA_HOME;
+    else process.env.XDG_DATA_HOME = prevXdg;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const outputsRoot = getDefaultReplOutputsRoot();
+  resetOutputCleanupThrottle(outputsRoot);
+  const tenDaysAgo = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
+  const otherProcDir = join(outputsRoot, "ses_other_proc");
+  const staleDir = join(outputsRoot, "ses_stale");
+  for (const dir of [otherProcDir, staleDir]) {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "spill.txt"), "data");
+    utimesSync(dir, tenDaysAgo, tenDaysAgo);
+  }
+  const leasesDir = join(outputsRoot, ".active");
+  mkdirSync(leasesDir, { recursive: true });
+  const foreignLease = join(leasesDir, `${process.pid}-99999.json`);
+  writeFileSync(foreignLease, JSON.stringify({ pid: process.pid, dirs: [otherProcDir] }));
+
+  const hooks = new Map();
+  const teardown = await createReplModePlugin().setup({
+    location: { directory: root },
+    options: {},
+    tool: { async transform(fn) { fn({ list: () => [], remove() {}, add() {} }); } },
+    session: { async hook(name, fn) { hooks.set(name, fn); } },
+  });
+
+  hooks.get("context")({ sessionID: "ses_current", system: [], messages: [], tools: {} });
+  const deadline = Date.now() + 3000;
+  while (existsSync(staleDir) && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.equal(existsSync(staleDir), false, "unleased stale sibling should be deleted");
+  assert.equal(existsSync(otherProcDir), true, "sibling leased by another live process must be preserved");
+
+  const leasesBeforeTeardown = readdirSync(leasesDir).filter((f) => f.endsWith(".json"));
+  assert.ok(leasesBeforeTeardown.length >= 2, `expected plugin lease file, got ${leasesBeforeTeardown}`);
+
+  await teardown?.();
+  const leasesAfterTeardown = readdirSync(leasesDir).filter((f) => f.endsWith(".json"));
+  assert.deepEqual(leasesAfterTeardown, [`${process.pid}-99999.json`]);
 });

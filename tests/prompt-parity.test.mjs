@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import * as pi from "../pi/src/prompt.ts";
-import * as opencode from "../opencode/src/prompt.mjs";
+import * as opencode from "../opencode/src/prompt.ts";
 
 /** Map OpenCode wording onto Pi wording; every other character must match. */
 function asPi(text) {

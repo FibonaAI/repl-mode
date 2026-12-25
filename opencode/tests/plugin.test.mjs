@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { BunReplRuntime } from "../src/bun-repl.mjs";
+import { BunReplRuntime } from "../src/bun-repl.ts";
 
 const PLUGIN_DIR = fileURLToPath(new URL("..", import.meta.url));
 const MOCK_MCP_SERVER = fileURLToPath(new URL("./fixtures/mock-mcp-server.mjs", import.meta.url));
