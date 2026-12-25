@@ -32,6 +32,8 @@ import {
 	isExposedReplTool,
 	prepareReplCodemodeSection,
 	prepareReplLoadout,
+	TOOL_SEARCH_DIRECT_CALL_ERROR,
+	TOOL_SEARCH_TOOL_NAME,
 } from "./loadout.ts";
 import { NodeReplRuntime } from "./node-repl.ts";
 import {
@@ -360,6 +362,20 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 				pendingResetReason = sessionStartReasonLabel(event.reason);
 				resetNoticeSentForCurrentState = false;
 			}
+		});
+
+		// `hiddenDeclarations` keeps `tool_search` in `agent.state.tools` (so it survives deactivation,
+		// `/tree`, and resume); block direct calls in `only` / `pure` so a stray call cannot bypass
+		// hiding and activate deferred tools as top-level declarations.
+		pi.on("tool_call", (event) => {
+			if (event.parentToolCallId || event.toolName !== TOOL_SEARCH_TOOL_NAME) return;
+			const mode = config.getEffectiveMode();
+			if (mode !== "only" && mode !== "pure") return;
+			if (!pi.getActiveTools().includes(CODEMODE_TOOL_NAME)) return;
+			return {
+				block: true,
+				reason: TOOL_SEARCH_DIRECT_CALL_ERROR,
+			};
 		});
 
 		pi.on("before_agent_start", (event, ctx) => {

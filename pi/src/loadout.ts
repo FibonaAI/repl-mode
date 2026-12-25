@@ -23,6 +23,11 @@ import type { CodemodeJsonSchema, CodemodeTool } from "./vendor/pi-codemode/type
  */
 export const DEFAULT_CODEMODE_INLINE_BUDGET = 0;
 
+/** Pi's built-in deferred tool discovery tool, hidden in `only` / `pure` so discovery unifies on `api()`. */
+export const TOOL_SEARCH_TOOL_NAME = "tool_search";
+
+export const TOOL_SEARCH_DIRECT_CALL_ERROR = `Tool ${TOOL_SEARCH_TOOL_NAME} is not available as a direct tool call: discover unlisted tools and namespaces from a ${CODEMODE_TOOL_NAME} script using \`await api(...)\``;
+
 /** Pi built-in file/shell tools excluded in `mode: "pure"` (MCP and extension tools remain available). */
 export const PURE_EXCLUDED_BUILTIN_TOOLS = new Set([
 	"read",
@@ -40,7 +45,11 @@ const TEXT_OUTPUT_SCHEMA: CodemodeJsonSchema = { type: "string" };
 
 /** Single source of truth for whether a tool is callable from REPL scripts in the given mode. */
 export function isExposedReplTool(name: string, mode: ReplMode): boolean {
-	return name !== CODEMODE_TOOL_NAME && !(mode === "pure" && PURE_EXCLUDED_BUILTIN_TOOLS.has(name));
+	return (
+		name !== CODEMODE_TOOL_NAME &&
+		name !== TOOL_SEARCH_TOOL_NAME &&
+		!(mode === "pure" && PURE_EXCLUDED_BUILTIN_TOOLS.has(name))
+	);
 }
 
 /**
@@ -170,9 +179,9 @@ export interface PrepareReplLoadoutOptions {
 
 /**
  * Native Pi `ToolDefinition.prepareLoadout` implementation for `pi-repl-mode`:
- * - `mode: "on"`: keeps direct tools declared (annotating those with non-text `outputSchema` on how scripts call them).
- * - `mode: "only"`: hides active direct tool declarations; the `<codemode>` section lists them inline.
- * - `mode: "pure"`: hides active direct tool declarations and excludes Pi's built-in file/shell tools, keeping MCP & extension tools.
+ * - `mode: "on"`: keeps direct tools and `tool_search` declared (annotating direct tools with non-text `outputSchema` on how scripts call them).
+ * - `mode: "only"`: hides active direct tool declarations and `tool_search`; the `<codemode>` section lists direct tools inline and unifies discovery via `api()`.
+ * - `mode: "pure"`: hides active direct tool declarations and `tool_search`, and excludes Pi's built-in file/shell tools, keeping MCP & extension tools.
  */
 export function prepareReplLoadout(loadout: ToolLoadout, options: PrepareReplLoadoutOptions): ToolLoadoutChanges {
 	const mode = options.mode;
@@ -225,36 +234,44 @@ export function prepareReplLoadout(loadout: ToolLoadout, options: PrepareReplLoa
 	}
 
 	const listedDirect = options.listedDirectTools;
+	const hiddenDeclarations: string[] = [];
+	if (mode === "only" || mode === "pure") {
+		for (const tool of allCallable) {
+			if (!isDirect(tool) || !declaredNames.has(tool.name)) continue;
+			if (!isExposedReplTool(tool.name, mode) || (listedDirect?.has(tool.name) ?? true)) {
+				hiddenDeclarations.push(tool.name);
+			}
+		}
+		if (declaredNames.has(TOOL_SEARCH_TOOL_NAME) && !hiddenDeclarations.includes(TOOL_SEARCH_TOOL_NAME)) {
+			hiddenDeclarations.push(TOOL_SEARCH_TOOL_NAME);
+		}
+	}
 	return {
 		descriptions,
-		hiddenDeclarations:
-			mode === "only" || mode === "pure"
-				? allCallable
-						.filter((tool) => {
-							if (!isDirect(tool) || !declaredNames.has(tool.name)) return false;
-							if (!isExposedReplTool(tool.name, mode)) return true;
-							return listedDirect?.has(tool.name) ?? true;
-						})
-						.map((tool) => tool.name)
-				: [],
+		hiddenDeclarations,
 	};
 }
 
 /**
  * Native Pi 1.11+ `ToolDefinition.directCallError` implementation for `pi-repl-mode`:
- * when the model directly calls a tool only reachable from REPL scripts (e.g. a `codemode`
- * tool or an unloaded `deferred` / MCP tool), guide it to `await tools.<id>(args)` in
- * `codemode` instead of returning a generic "Tool X not found".
+ * - In `only` / `pure`, redirects direct `tool_search` calls to `await api(...)` inside `codemode`
+ *   (never `tools.tool_search`, since `tool_search` is `model-only` and not exposed in `tools.*`).
+ * - When the model directly calls a tool only reachable from REPL scripts (e.g. a `codemode`
+ *   tool or an unloaded `deferred` / MCP tool), guides it to `await tools.<id>(args)` in
+ *   `codemode` instead of returning a generic "Tool X not found".
  *
- * Leaves active `declared` tools alone (e.g. a tool activated mid-turn by `tool_search` in a
- * sequential batch) and excludes tools filtered out of REPL scripts by `isExposedReplTool`
- * (such as built-in file/shell tools in `mode: "pure"`).
+ * Leaves other active `declared` tools alone (e.g. a tool activated mid-turn by `tool_search` in a
+ * sequential batch in `mode: "on"`) and excludes tools filtered out of REPL scripts by
+ * `isExposedReplTool` (such as built-in file/shell tools in `mode: "pure"`).
  */
 export function getReplDirectCallError(
 	name: string,
 	loadout: ToolLoadout,
 	mode: ReplMode,
 ): string | undefined {
+	if (name === TOOL_SEARCH_TOOL_NAME && (mode === "only" || mode === "pure")) {
+		return TOOL_SEARCH_DIRECT_CALL_ERROR;
+	}
 	if (loadout.declared.some((tool) => tool.name === name)) return undefined;
 	if (!isExposedReplTool(name, mode)) return undefined;
 	if (!loadout.callable.some((tool) => tool.name === name)) return undefined;
