@@ -1,4 +1,4 @@
-import { CODEMODE_TOOL_NAME, createReplPrompt, type ReplPromptGuidelinesOptions } from "./prompt-core.ts";
+import { CODEMODE_TOOL_NAME, createReplPrompt, type ReplPromptGuidelinesOptions } from "./shared/prompt-core.ts";
 
 export { CODEMODE_TOOL_NAME };
 

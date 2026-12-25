@@ -5,7 +5,7 @@ import {
 	type ReplMode,
 	type ReplPromptGuidelinesOptions,
 	type ReplToolIntroOptions,
-} from "./prompt-core.ts";
+} from "./shared/prompt-core.ts";
 
 export {
 	CODEMODE_TOOL_NAME,

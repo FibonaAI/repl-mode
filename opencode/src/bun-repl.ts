@@ -12,9 +12,9 @@ import {
   formatTimeoutSeconds,
   resolveMaxLineChars as resolveSharedMaxLineChars,
   resolveMaxViewChars as resolveSharedMaxViewChars,
-} from "./output-format.ts";
+} from "./shared/output-format.ts";
 import { buildReplResetNote } from "./prompt.ts";
-import { createChildExitCleanup, killProcessTreeSync } from "./repl-process.ts";
+import { createChildExitCleanup, killProcessTreeSync } from "./shared/repl-process.ts";
 import {
   checkMemoryWarning,
   memoryLimitReason,
@@ -22,7 +22,7 @@ import {
   resolveMemoryWarningRatio,
   watchReplMemory,
   type MemoryWarningInfo,
-} from "./repl-memory.ts";
+} from "./shared/repl-memory.ts";
 
 export { DEFAULT_MAX_LINE_CHARS, DEFAULT_MAX_VIEW_CHARS };
 export const DEFAULT_CELL_TIMEOUT_SECONDS = 300;

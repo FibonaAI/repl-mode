@@ -12,12 +12,12 @@ import {
   resolveMaxLineChars,
   resolveMaxViewChars,
 } from "../src/bun-repl.ts";
-import { DEFAULT_MAX_MEMORY_MIB } from "../src/repl-memory.ts";
+import { DEFAULT_MAX_MEMORY_MIB } from "../src/shared/repl-memory.ts";
 import { buildCodemodeDescription, buildReplPromptGuidelines } from "../src/prompt.ts";
 import { buildReplToolCatalogSync, createReplToolBridge } from "../src/bridge.ts";
 import { buildCatalogState, runCatalogSearch } from "../src/tools-proxy.ts";
 import { createReplModePlugin, getDefaultReplOutputsRoot, normalizeOptions, replaceBuiltInCodeModeInSystem } from "../src/index.ts";
-import { resetOutputCleanupThrottle } from "../src/output-cleanup.ts";
+import { resetOutputCleanupThrottle } from "../src/shared/output-cleanup.ts";
 
 const PNG_1X1_BASE64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";

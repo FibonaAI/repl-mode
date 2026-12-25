@@ -3,15 +3,15 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { getSharedTargets, listSharedModules } from "../scripts/sync-shared.mjs";
+import { getSharedTargets, listExtraSharedTargets, listSharedModules } from "../scripts/sync-shared.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import * as piFmt from "../pi/src/output-format.ts";
-import * as ocFmt from "../opencode/src/output-format.ts";
-import * as piCleanup from "../pi/src/output-cleanup.ts";
-import * as ocCleanup from "../opencode/src/output-cleanup.ts";
-import * as piMem from "../pi/src/repl-memory.ts";
-import * as ocMem from "../opencode/src/repl-memory.ts";
+import * as piFmt from "../pi/src/shared/output-format.ts";
+import * as ocFmt from "../opencode/src/shared/output-format.ts";
+import * as piCleanup from "../pi/src/shared/output-cleanup.ts";
+import * as ocCleanup from "../opencode/src/shared/output-cleanup.ts";
+import * as piMem from "../pi/src/shared/repl-memory.ts";
+import * as ocMem from "../opencode/src/shared/repl-memory.ts";
 import { finalizeCapturedImages as piFinalizeImages } from "../pi/src/images.ts";
 import { finalizeCapturedImages as ocFinalizeImages } from "../opencode/src/images.ts";
 
@@ -34,6 +34,7 @@ function makeSessionDir(root, name, { sizeBytes = 100, ageMs = 0, now = Date.now
 test("pi and opencode generated shared .ts modules match shared/ single source of truth", () => {
 	const modules = listSharedModules();
 	assert.deepEqual(modules, ["output-cleanup", "output-format", "prompt-core", "repl-child-helpers", "repl-memory", "repl-process"]);
+	assert.deepEqual(listExtraSharedTargets(modules), [], "generated src/shared/ dirs should not contain stale files");
 	for (const name of modules) {
 		for (const target of getSharedTargets(name)) {
 			assert.equal(

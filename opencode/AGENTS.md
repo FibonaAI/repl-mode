@@ -9,14 +9,14 @@ Package-specific guidance for `opencode/`. See root `AGENTS.md` for the shared c
 ## Layout
 
 - `index.ts` / `src/index.ts` — Plugin entry (`createReplModePlugin`): option normalization, tool folding per mode (`PURE_EXCLUDED_BUILTIN_TOOLS` = `read`, `edit`, `patch`, `write`, `shell`, `grep`, `glob`), fixed-description `codemode` registration through `ctx.tool.transform`, in-place `core/codemode` replacement in `input.system` (`replaceBuiltInCodeModeInSystem`, preserving sibling `core/skill-guidance` / `core/instructions` / `core/date` / `core/environment` blocks), nested media attachment forwarding, reset and compaction notices.
-- `src/prompt.ts` — OpenCode prompt config built from `src/prompt-core.ts`.
+- `src/prompt.ts` — OpenCode prompt config built from `src/shared/prompt-core.ts`.
 - `src/declarations.ts` — OpenCode 2.6-aligned TypeScript signature renderer (JSDoc comments, constraint tags, `Promise<Output>`) and `# Code Mode` system section builder (`## Tools`, `Other tools`, `## Namespaces`).
 - `src/bridge.ts` — Tool catalog (Effect Schema / JSON Schema, `options.codemode` object metadata, `DEFAULT_INLINE_BUDGET = 0`), `tools.*` bridge returning structured `result.output` and enforcing third-party plugin permissions.
 - `src/bun-repl.ts` — Parent-side `BunReplRuntime`: spawn, IPC, busy guard, cancel-then-kill interrupts, memory resets, output spilling.
-- `src/bun-repl-child.ts` — Child running `node:repl` under Bun, with the `_handleError` hook (Bun routes cell errors there without calling the eval callback) and IPC `cancel` (reusing `src/repl-child-helpers.ts`).
+- `src/bun-repl-child.ts` — Child running `node:repl` under Bun, with the `_handleError` hook (Bun routes cell errors there without calling the eval callback) and IPC `cancel` (reusing `src/shared/repl-child-helpers.ts`).
 - `src/tools-proxy.ts` — Child-side guarded `tools` / dot-namespace proxy (flat, `tools.<ns>.<name>`, unambiguous loose case/punctuation routing, `tools.search` alias) and OpenCode 2.6-aligned synchronous BM25F `search(...)` global.
 - `src/images.ts` — Image capture validation and multimodal result formatting.
-- `src/prompt-core.ts`, `src/repl-child-helpers.ts`, `src/repl-process.ts`, `src/repl-memory.ts`, `src/output-format.ts`, `src/output-cleanup.ts` — Generated verbatim from `shared/*.ts` (`npm run sync:shared`). Do not edit directly.
+- `src/shared/` — Generated verbatim from `shared/*.ts` (`npm run sync:shared`): `output-cleanup.ts`, `output-format.ts`, `prompt-core.ts`, `repl-child-helpers.ts`, `repl-memory.ts`, `repl-process.ts`. Do not edit directly.
 - `tests/bun-repl.test.mjs` — Runtime unit tests.
 - `tests/plugin.test.mjs` + `tests/fixtures/mock-mcp-server.mjs` — End-to-end tests that run a real OpenCode binary (2.4+ / 2.6+) with stdio MCP servers, permission rules, and experimental flags against a mock Responses server.
 - `scripts/smoke-live.mjs` — Opt-in automated live-API smoke runner (`npm --prefix opencode run test:smoke`).

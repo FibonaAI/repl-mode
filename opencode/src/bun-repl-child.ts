@@ -7,7 +7,7 @@ import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import repl, { type REPLServer } from "node:repl";
 import { PassThrough } from "node:stream";
-import { DEFAULT_MAX_LINE_CHARS } from "./output-format.ts";
+import { DEFAULT_MAX_LINE_CHARS } from "./shared/output-format.ts";
 import {
   createOutputCaptureFields,
   flushPendingText,
@@ -21,7 +21,7 @@ import {
   replError,
   sendIpc,
   sendIpcWithJsonFallback,
-} from "./repl-child-helpers.ts";
+} from "./shared/repl-child-helpers.ts";
 import { buildCatalogState, defineToolGlobals } from "./tools-proxy.ts";
 
 const BUN_FALLBACK_ERROR = "Bun REPL error could not be rendered";

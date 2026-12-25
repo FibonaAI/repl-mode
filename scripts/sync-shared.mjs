@@ -1,21 +1,25 @@
 #!/usr/bin/env node
 /**
  * Sync shared TypeScript modules in `shared/` into both independent packages:
- * - `pi/src/<name>.ts`
- * - `opencode/src/<name>.ts`
+ * - `pi/src/shared/<name>.ts`
+ * - `opencode/src/shared/<name>.ts`
  *
  * Usage:
  *   node scripts/sync-shared.mjs [--check]
  */
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = resolve(SCRIPT_DIR, "..");
 export const SHARED_DIR = join(REPO_ROOT, "shared");
-export const PI_SRC_DIR = join(REPO_ROOT, "pi", "src");
-export const OPENCODE_SRC_DIR = join(REPO_ROOT, "opencode", "src");
+export const PI_SHARED_DIR = join(REPO_ROOT, "pi", "src", "shared");
+export const OPENCODE_SHARED_DIR = join(REPO_ROOT, "opencode", "src", "shared");
+export const SHARED_TARGET_DIRS = [
+	{ relDir: "pi/src/shared", absDir: PI_SHARED_DIR },
+	{ relDir: "opencode/src/shared", absDir: OPENCODE_SHARED_DIR },
+];
 
 export function listSharedModules() {
 	return readdirSync(SHARED_DIR)
@@ -31,24 +35,32 @@ export function renderSharedModule(name, source) {
 export function getSharedTargets(name) {
 	const sourcePath = join(SHARED_DIR, `${name}.ts`);
 	const expected = renderSharedModule(name, readFileSync(sourcePath, "utf8"));
-	return [
-		{
-			relPath: `pi/src/${name}.ts`,
-			absPath: join(PI_SRC_DIR, `${name}.ts`),
-			expected,
-		},
-		{
-			relPath: `opencode/src/${name}.ts`,
-			absPath: join(OPENCODE_SRC_DIR, `${name}.ts`),
-			expected,
-		},
-	];
+	return SHARED_TARGET_DIRS.map(({ relDir, absDir }) => ({
+		relPath: `${relDir}/${name}.ts`,
+		absPath: join(absDir, `${name}.ts`),
+		expected,
+	}));
+}
+
+export function listExtraSharedTargets(modules = listSharedModules()) {
+	const expectedNames = new Set(modules.map((name) => `${name}.ts`));
+	const extra = [];
+	for (const { relDir, absDir } of SHARED_TARGET_DIRS) {
+		if (!existsSync(absDir)) continue;
+		for (const file of readdirSync(absDir).sort()) {
+			if (!expectedNames.has(file)) {
+				extra.push({ relPath: `${relDir}/${file}`, absPath: join(absDir, file) });
+			}
+		}
+	}
+	return extra;
 }
 
 function main() {
 	const checkOnly = process.argv.includes("--check");
 	const modules = listSharedModules();
 	const drifted = [];
+	const extras = listExtraSharedTargets(modules);
 
 	for (const name of modules) {
 		for (const target of getSharedTargets(name)) {
@@ -56,25 +68,40 @@ function main() {
 			if (current !== target.expected) {
 				drifted.push(target.relPath);
 				if (!checkOnly) {
+					mkdirSync(dirname(target.absPath), { recursive: true });
 					writeFileSync(target.absPath, target.expected, "utf8");
 				}
 			}
 		}
 	}
 
+	if (!checkOnly) {
+		for (const extra of extras) {
+			rmSync(extra.absPath, { force: true });
+		}
+	}
+
 	if (checkOnly) {
-		if (drifted.length > 0) {
-			console.error(`Shared modules drifted from shared/: ${drifted.join(", ")}`);
+		if (drifted.length > 0 || extras.length > 0) {
+			if (drifted.length > 0) {
+				console.error(`Shared modules drifted from shared/: ${drifted.join(", ")}`);
+			}
+			if (extras.length > 0) {
+				console.error(`Unexpected files in generated shared dirs: ${extras.map((e) => e.relPath).join(", ")}`);
+			}
 			console.error("Run: npm run sync:shared");
 			process.exit(1);
 		}
-		console.log(`Shared modules are in sync (${modules.length} modules -> ${modules.length * 2} files).`);
+		console.log(`Shared modules are in sync (${modules.length} modules -> ${modules.length * SHARED_TARGET_DIRS.length} files).`);
 		return;
 	}
 
+	const summary = [];
+	if (drifted.length > 0) summary.push(`Synced ${drifted.length} file(s): ${drifted.join(", ")}`);
+	if (extras.length > 0) summary.push(`Removed ${extras.length} stale file(s): ${extras.map((e) => e.relPath).join(", ")}`);
 	console.log(
-		drifted.length > 0
-			? `Synced ${drifted.length} file(s) from shared/: ${drifted.join(", ")}`
+		summary.length > 0
+			? summary.join("; ")
 			: `All shared modules are already up to date (${modules.length} modules).`,
 	);
 }

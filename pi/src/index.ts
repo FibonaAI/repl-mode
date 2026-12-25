@@ -37,7 +37,7 @@ import {
 	TOOL_SEARCH_TOOL_NAME,
 } from "./loadout.ts";
 import { NodeReplRuntime } from "./node-repl.ts";
-import { createOutputDirLease, type OutputDirLease, scheduleOutputCleanup } from "./output-cleanup.ts";
+import { createOutputDirLease, type OutputDirLease, scheduleOutputCleanup } from "./shared/output-cleanup.ts";
 import {
 	buildCodemodeDescription,
 	buildModelReference,
@@ -51,7 +51,7 @@ import {
 	REPL_PROMPT_SNIPPET,
 	REPL_RESET_MESSAGE_TYPE,
 } from "./prompt.ts";
-import type { MemoryWarningInfo } from "./repl-memory.ts";
+import type { MemoryWarningInfo } from "./shared/repl-memory.ts";
 import { replRenderers } from "./renderer.ts";
 import { processImage, type ProcessImageOptions } from "./vendor/pi-codemode/image-process.ts";
 import {

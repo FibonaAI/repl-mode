@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import repl, { type REPLServer } from "node:repl";
 import { PassThrough } from "node:stream";
 import { pathToFileURL } from "node:url";
-import { DEFAULT_MAX_LINE_CHARS } from "./output-format.ts";
+import { DEFAULT_MAX_LINE_CHARS } from "./shared/output-format.ts";
 import {
 	createOutputCaptureFields,
 	flushPendingText,
@@ -18,7 +18,7 @@ import {
 	replError,
 	sendIpc,
 	sendIpcWithJsonFallback,
-} from "./repl-child-helpers.ts";
+} from "./shared/repl-child-helpers.ts";
 import {
 	type AllToolSummary,
 	defineToolGlobals,

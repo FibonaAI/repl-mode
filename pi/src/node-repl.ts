@@ -6,7 +6,7 @@ import {
 	resolveMemoryWarningRatio,
 	watchReplMemory,
 	type MemoryWarningInfo,
-} from "./repl-memory.ts";
+} from "./shared/repl-memory.ts";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
@@ -25,9 +25,9 @@ import {
 	formatTimeoutSeconds,
 	resolveMaxLineChars as resolveSharedMaxLineChars,
 	resolveMaxViewChars as resolveSharedMaxViewChars,
-} from "./output-format.ts";
+} from "./shared/output-format.ts";
 import { buildReplResetNote } from "./prompt.ts";
-import { createChildExitCleanup, killProcessTreeSync } from "./repl-process.ts";
+import { createChildExitCleanup, killProcessTreeSync } from "./shared/repl-process.ts";
 
 export { DEFAULT_MAX_LINE_CHARS, DEFAULT_MAX_VIEW_CHARS };
 export const DEFAULT_CELL_TIMEOUT_SECONDS = 300;

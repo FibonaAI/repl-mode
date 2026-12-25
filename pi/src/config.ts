@@ -19,7 +19,7 @@ import {
 	DEFAULT_MAX_MEMORY_MIB,
 	resolveMaxMemoryMiB,
 	resolveMemoryWarningRatio,
-} from "./repl-memory.ts";
+} from "./shared/repl-memory.ts";
 
 export const REPL_DATA_DIR_NAME = "pi-repl-mode";
 export const REPL_TOOL_PROTOCOL_FLAG = "repl-tool-protocol";

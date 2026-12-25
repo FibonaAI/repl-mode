@@ -12,7 +12,7 @@ import {
 	resolveMaxLineChars,
 	resolveMaxViewChars,
 } from "../src/node-repl.ts";
-import { DEFAULT_MAX_MEMORY_MIB } from "../src/repl-memory.ts";
+import { DEFAULT_MAX_MEMORY_MIB } from "../src/shared/repl-memory.ts";
 import { buildCodemodeDescription, buildReplPromptGuidelines } from "../src/prompt.ts";
 
 const TINY_PNG_BASE64 =

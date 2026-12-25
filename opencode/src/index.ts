@@ -13,7 +13,7 @@ import {
   resolveMaxLineChars,
   resolveMaxViewChars,
 } from "./bun-repl.ts";
-import { createOutputDirLease, type OutputDirLease, scheduleOutputCleanup } from "./output-cleanup.ts";
+import { createOutputDirLease, type OutputDirLease, scheduleOutputCleanup } from "./shared/output-cleanup.ts";
 import {
   buildCodemodeDescription,
   buildReplMemoryWarningNotice,
@@ -22,7 +22,7 @@ import {
   CODEMODE_TOOL_NAME,
   REPL_COMPACTION_NOTICE,
 } from "./prompt.ts";
-import { resolveMaxMemoryMiB, resolveMemoryWarningRatio } from "./repl-memory.ts";
+import { resolveMaxMemoryMiB, resolveMemoryWarningRatio } from "./shared/repl-memory.ts";
 
 export { CODEMODE_TOOL_NAME };
 export const REPL_DATA_DIR_NAME = "opencode-repl-mode";
