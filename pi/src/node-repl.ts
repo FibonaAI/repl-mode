@@ -17,6 +17,7 @@ import {
 	DEFAULT_MAX_VIEW_CHARS,
 	formatOutputAndErrorView,
 	formatTimeoutSeconds,
+	type FormatOutputAndErrorOptions,
 } from "./output-format.mjs";
 
 export { DEFAULT_MAX_LINE_CHARS, DEFAULT_MAX_VIEW_CHARS };
@@ -103,6 +104,9 @@ interface ActiveCell {
 	finish: (params: {
 		ok: boolean;
 		error?: string;
+		rawError?: string;
+		errorCappedLines?: number;
+		errorTruncated?: boolean;
 		killChild?: boolean;
 		replResetReason?: string;
 	}) => void;
@@ -119,7 +123,16 @@ type ChildMessage =
 			global?: DiscoveryGlobal;
 			args?: unknown;
 	  }
-	| { type: "done"; cellId: number; rssBytes: number; ok: boolean; error?: string };
+	| {
+			type: "done";
+			cellId: number;
+			rssBytes: number;
+			ok: boolean;
+			error?: string;
+			rawError?: string;
+			errorCappedLines?: number;
+			errorTruncated?: boolean;
+	  };
 
 const EXIT_CLEANUP_KEY = Symbol.for("pi-repl-mode.exit-cleanup");
 
@@ -199,6 +212,7 @@ function formatCellTextView(
 	outputDir: string,
 	maxViewChars: number,
 	maxLineChars: number,
+	options?: FormatOutputAndErrorOptions,
 ): { outputText: string; errorText: string; truncated: boolean; fullOutputPath: string | undefined } {
 	return formatOutputAndErrorView(
 		rawOutput,
@@ -215,6 +229,7 @@ function formatCellTextView(
 			}
 		},
 		maxLineChars,
+		options,
 	);
 }
 
@@ -523,7 +538,13 @@ export class NodeReplRuntime {
 			else if (active.interrupt !== undefined) {
 				active.finish({ ok: false, error: active.interrupt.preservedError, killChild: false });
 			} else {
-				active.finish({ ok: message.ok, error: message.error });
+				active.finish({
+					ok: message.ok,
+					error: message.error,
+					rawError: message.rawError,
+					errorCappedLines: message.errorCappedLines,
+					errorTruncated: message.errorTruncated,
+				});
 			}
 		} else if (message.type === "host_call") {
 			void this._dispatchHostCall(active, message);
@@ -671,7 +692,7 @@ export class NodeReplRuntime {
 				settled: false,
 				aborted: false,
 				timedOut: false,
-				finish: ({ ok, error, killChild, replResetReason }) => {
+				finish: ({ ok, error, rawError, errorCappedLines, errorTruncated, killChild, replResetReason }) => {
 					if (active.settled) return;
 					active.settled = true;
 					clearTimers();
@@ -719,7 +740,20 @@ export class NodeReplRuntime {
 								errorText,
 								truncated,
 								fullOutputPath,
-							} = formatCellTextView(combineCapturedText(ordered), resultError ?? "", this.outputDir, maxViewChars, maxLineChars);
+							} = formatCellTextView(
+								combineCapturedText(ordered),
+								resultError ?? "",
+								this.outputDir,
+								maxViewChars,
+								maxLineChars,
+								!ok
+									? {
+											spillError: rawError,
+											preCappedErrorLines: errorCappedLines,
+											preTruncatedError: errorTruncated,
+										}
+									: undefined,
+							);
 
 							const textSections: string[] = [];
 							if (capturedText) textSections.push(capturedText);
@@ -876,7 +910,7 @@ export class NodeReplRuntime {
 					cellId,
 					code,
 					hasBridge: Boolean(toolBridge),
-					maxLineChars,
+					maxLineChars: maxLineChars > 0 && maxLineChars < maxViewChars ? maxLineChars : 0,
 					pendingNamespaces: toolBridge?.pendingNamespaces ? [...toolBridge.pendingNamespaces] : [],
 					...(needsCatalogSync && toolBridge
 						? {

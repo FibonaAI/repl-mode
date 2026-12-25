@@ -30,6 +30,12 @@ export interface SpillResult {
 	spillSuffix: string;
 }
 
+export interface FormatOutputAndErrorOptions {
+	spillError?: string;
+	preCappedErrorLines?: number;
+	preTruncatedError?: boolean;
+}
+
 export interface FormattedCellTextView {
 	outputText: string;
 	errorText: string;
@@ -58,4 +64,5 @@ export function formatOutputAndErrorView(
 	maxViewChars: number,
 	spill: (rawToSpill: string) => SpillResult,
 	maxLineChars?: number,
+	options?: FormatOutputAndErrorOptions,
 ): FormattedCellTextView;

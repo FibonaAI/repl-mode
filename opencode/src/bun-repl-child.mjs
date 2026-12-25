@@ -176,20 +176,41 @@ function replError(error, code, filename) {
 
 const SUBPROCESS_STREAM_MAX_CHARS = 10_000;
 
+function boundRawStream(rawText) {
+  if (rawText.length <= MAX_OUTPUT_CHARS) return rawText;
+  let end = MAX_OUTPUT_CHARS;
+  const prev = rawText.charCodeAt(end - 1);
+  const next = rawText.charCodeAt(end);
+  if (prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) end -= 1;
+  return `${rawText.slice(0, end)}\n[... ${rawText.length - end} characters omitted from raw spill (exceeded ${MAX_OUTPUT_CHARS} char limit) ...]`;
+}
+
 function formatSubprocessStream(name, value, maxLineChars = DEFAULT_MAX_LINE_CHARS) {
   const isBuffer = Buffer.isBuffer(value);
-  if (isBuffer && !isUtf8(value)) return `${name}: <binary, ${value.length} bytes>`;
+  if (isBuffer && !isUtf8(value)) {
+    const summary = `${name}: <binary, ${value.length} bytes>`;
+    return { view: summary, raw: summary, cappedLines: 0, streamTruncated: false };
+  }
+  const rawText = isBuffer ? value.toString("utf8") : value;
   // Commands can emit ANSI escapes even when our own inspector has colors disabled.
-  const text = stripAnsi(isBuffer ? value.toString("utf8") : value);
-  if (isBuffer && /[\x00-\x08\x0e-\x1f\x7f]/.test(text)) return `${name}: <binary, ${value.length} bytes>`;
+  const text = stripAnsi(rawText);
+  if (isBuffer && /[\x00-\x08\x0e-\x1f\x7f]/.test(text)) {
+    const summary = `${name}: <binary, ${value.length} bytes>`;
+    return { view: summary, raw: summary, cappedLines: 0, streamTruncated: false };
+  }
   const collapsed = collapseCarriageReturns(text);
-  const cleaned =
+  const lineCap =
     maxLineChars > 0 && maxLineChars < SUBPROCESS_STREAM_MAX_CHARS
-      ? capLongLines(collapsed, maxLineChars).text
-      : collapsed;
+      ? capLongLines(collapsed, maxLineChars)
+      : { text: collapsed, truncated: false, cappedLines: 0 };
   // Keep util.inspect's default string bound while preserving both start and end diagnostics.
-  const view = truncateMiddle(cleaned, SUBPROCESS_STREAM_MAX_CHARS).text;
-  return `${name}:\n${view}`;
+  const middle = truncateMiddle(lineCap.text, SUBPROCESS_STREAM_MAX_CHARS);
+  return {
+    view: `${name}:\n${middle.text}`,
+    raw: `${name}:\n${boundRawStream(rawText)}`,
+    cappedLines: lineCap.cappedLines,
+    streamTruncated: middle.truncated,
+  };
 }
 
 function formatSubprocessError(error, maxLineChars = DEFAULT_MAX_LINE_CHARS) {
@@ -221,16 +242,26 @@ function formatSubprocessError(error, maxLineChars = DEFAULT_MAX_LINE_CHARS) {
   }
   delete metadata.pid;
   const details = Object.defineProperties({}, metadata);
-  return [
-    trace,
-    inspect(details, { colors: false, customInspect: false }),
-    formatSubprocessStream("stdout", stdout.value, maxLineChars),
-    formatSubprocessStream("stderr", stderr.value, maxLineChars),
-  ].join("\n");
+  const detailsText = inspect(details, { colors: false, customInspect: false });
+  const stdoutPart = formatSubprocessStream("stdout", stdout.value, maxLineChars);
+  const stderrPart = formatSubprocessStream("stderr", stderr.value, maxLineChars);
+  const view = [trace, detailsText, stdoutPart.view, stderrPart.view].join("\n");
+  const rawText =
+    stdoutPart.raw !== stdoutPart.view || stderrPart.raw !== stderrPart.view
+      ? [trace, detailsText, stdoutPart.raw, stderrPart.raw].join("\n")
+      : undefined;
+  const cappedLines = stdoutPart.cappedLines + stderrPart.cappedLines;
+  const truncated = stdoutPart.streamTruncated || stderrPart.streamTruncated;
+  return {
+    text: view,
+    ...(rawText !== undefined ? { rawText } : {}),
+    ...(cappedLines > 0 ? { cappedLines } : {}),
+    ...(truncated ? { truncated: true } : {}),
+  };
 }
 
-function formatReplError(error, maxLineChars = DEFAULT_MAX_LINE_CHARS) {
-  if (typeof error === "string") return error;
+function formatReplErrorDetails(error, maxLineChars = DEFAULT_MAX_LINE_CHARS) {
+  if (typeof error === "string") return { text: error };
   try {
     const subprocess = formatSubprocessError(error, maxLineChars);
     if (subprocess !== undefined) return subprocess;
@@ -238,25 +269,29 @@ function formatReplError(error, maxLineChars = DEFAULT_MAX_LINE_CHARS) {
     /* Fall back to generic inspection for unusual error objects. */
   }
   try {
-    return inspect(error, { colors: false });
+    return { text: inspect(error, { colors: false }) };
   } catch {
     /* Custom inspect hooks can be user code. */
   }
   try {
-    return inspect(error, { colors: false, customInspect: false });
+    return { text: inspect(error, { colors: false, customInspect: false }) };
   } catch {
     /* Ignore throwing property getters during fallback inspection. */
   }
   try {
-    if (typeof error?.stack === "string") return error.stack;
+    if (typeof error?.stack === "string") return { text: error.stack };
   } catch {
     /* Error stack getters can be user code. */
   }
   try {
-    return String(error);
+    return { text: String(error) };
   } catch {
-    return "Bun REPL error could not be rendered";
+    return { text: "Bun REPL error could not be rendered" };
   }
+}
+
+function formatReplError(error, maxLineChars = DEFAULT_MAX_LINE_CHARS) {
+  return formatReplErrorDetails(error, maxLineChars).text;
 }
 
 function sendIpc(message) {
@@ -615,7 +650,17 @@ async function runCell(message) {
     flushPendingText(span);
     span.settled = true;
     settlePendingHostCalls(span, "REPL cell failed before host call completed.");
-    sendIpc({ type: "done", cellId, rssBytes: process.memoryUsage().rss, ok: false, error: formatReplError(error, span.maxLineChars) });
+    const formattedError = formatReplErrorDetails(error, span.maxLineChars);
+    sendIpc({
+      type: "done",
+      cellId,
+      rssBytes: process.memoryUsage().rss,
+      ok: false,
+      error: formattedError.text,
+      ...(formattedError.rawText !== undefined ? { rawError: formattedError.rawText } : {}),
+      ...(formattedError.cappedLines ? { errorCappedLines: formattedError.cappedLines } : {}),
+      ...(formattedError.truncated ? { errorTruncated: true } : {}),
+    });
   } finally {
     activeEvalReject = null;
     if (activeSpan === span) activeSpan = undefined;
@@ -670,7 +715,16 @@ process.on("uncaughtException", (error) => {
     flushPendingText(span);
     span.settled = true;
     settlePendingHostCalls(span, "REPL cell crashed with uncaught exception.");
-    sendIpc({ type: "done", cellId: span.cellId, ok: false, error: formatReplError(error, span.maxLineChars) });
+    const formattedError = formatReplErrorDetails(error, span.maxLineChars);
+    sendIpc({
+      type: "done",
+      cellId: span.cellId,
+      ok: false,
+      error: formattedError.text,
+      ...(formattedError.rawText !== undefined ? { rawError: formattedError.rawText } : {}),
+      ...(formattedError.cappedLines ? { errorCappedLines: formattedError.cappedLines } : {}),
+      ...(formattedError.truncated ? { errorTruncated: true } : {}),
+    });
   }
   process.exit(1);
 });

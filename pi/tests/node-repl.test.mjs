@@ -1092,3 +1092,51 @@ test("Node REPL supports configurable maxLineChars including 0 to disable per-li
 	const cappedLine = subTightLines.find((line) => line.includes("characters omitted"));
 	assert.ok(cappedLine && cappedLine.length <= 200, `expected capped subprocess line <= 200, got ${cappedLine?.length}`);
 });
+
+test("Node REPL preserves raw subprocess streams for spilling and propagates truncation status", async (t) => {
+	const { runtime } = createRuntime(t);
+
+	// 1. Subprocess stdout line between 4,000 and 10,000 chars: capped inline, raw preserved in spill, truncated=true.
+	const midLineRes = await runtime.execute(
+		String.raw`require("node:child_process").execFileSync(process.execPath, ["-e", "process.stdout.write('\x1b[31mHEAD_SUB:' + 'a'.repeat(3000) + 'MID_' + 'SENTINEL' + 'b'.repeat(3000) + ':TAIL_SUB\x1b[0m'); process.exit(2)"], { encoding: "utf8", stdio: "pipe" })`,
+	);
+	assert.equal(midLineRes.isError, true);
+	assert.equal(midLineRes.details.truncated, true);
+	assert.ok(midLineRes.details.fullOutputPath);
+	const midText = resultText(midLineRes);
+	assert.doesNotMatch(midText, /\x1b/);
+	assert.doesNotMatch(midText, /MID_SENTINEL/);
+	assert.match(midText, /HEAD_SUB:/);
+	assert.match(midText, /:TAIL_SUB/);
+	assert.match(midText, /Long lines truncated: 1 line exceeded 4000 characters\. Full output saved to:/);
+	const midSpill = readFileSync(midLineRes.details.fullOutputPath, "utf8");
+	assert.match(midSpill, /\x1b\[31mHEAD_SUB:/);
+	assert.match(midSpill, /MID_SENTINEL/);
+	assert.match(midSpill, /:TAIL_SUB\x1b\[0m/);
+
+	// 2. When another part of the result triggers spilling, the saved spill still contains the uncapped subprocess stream.
+	const withOutputSpill = await runtime.execute(
+		'console.log("OUT_BLOB_" + "z".repeat(1200)); require("node:child_process").execFileSync(process.execPath, ["-e", "process.stdout.write(\'S:\' + \'m\'.repeat(3000) + \'KEEP_\' + \'IN_SPILL\' + \'n\'.repeat(3000) + \':E\'); process.exit(2)"], { encoding: "utf8", stdio: "pipe" })',
+		{ maxViewChars: 800, maxLineChars: 400 },
+	);
+	assert.equal(withOutputSpill.isError, true);
+	assert.equal(withOutputSpill.details.truncated, true);
+	assert.ok(withOutputSpill.details.fullOutputPath);
+	const comboSpill = readFileSync(withOutputSpill.details.fullOutputPath, "utf8");
+	assert.match(comboSpill, /OUT_BLOB_/);
+	assert.match(comboSpill, /KEEP_IN_SPILL/);
+
+	// 3. Multi-line subprocess stdout exceeding the 10,000-char stream cap preserves omitted middle lines in spill.
+	const bigMultiline = await runtime.execute(
+		'require("node:child_process").execFileSync(process.execPath, ["-e", "for (let i = 1; i <= 250; i++) console.log(\'L\' + String(i).padStart(3, \'0\') + \':\' + (i === 125 ? \'MIDDLE_\' + \'LINE_125\' : \'x\'.repeat(60))); process.exit(2)"], { encoding: "utf8", stdio: "pipe" })',
+	);
+	assert.equal(bigMultiline.isError, true);
+	assert.equal(bigMultiline.details.truncated, true);
+	assert.ok(bigMultiline.details.fullOutputPath);
+	const bigMultiText = resultText(bigMultiline);
+	assert.match(bigMultiText, /L001:/);
+	assert.match(bigMultiText, /L250:/);
+	assert.doesNotMatch(bigMultiText, /MIDDLE_LINE_125/);
+	assert.match(bigMultiText, /\[Error truncated\. Full output saved to:/);
+	assert.match(readFileSync(bigMultiline.details.fullOutputPath, "utf8"), /MIDDLE_LINE_125/);
+});

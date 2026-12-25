@@ -333,6 +333,7 @@ export function formatOutputAndErrorView(
   maxViewChars,
   spill,
   maxLineChars = DEFAULT_MAX_LINE_CHARS,
+  options = undefined,
 ) {
   const cleanedOutput = collapseCarriageReturns(stripAnsi(rawOutput));
   const cleanedError = collapseCarriageReturns(stripAnsi(rawError));
@@ -345,6 +346,10 @@ export function formatOutputAndErrorView(
     ? capLongLines(cleanedError, maxLineChars)
     : { text: cleanedError, truncated: false, cappedLines: 0 };
 
+  const preCappedErrorLines = Math.max(0, Math.floor(options?.preCappedErrorLines ?? 0));
+  const preTruncatedError = Boolean(options?.preTruncatedError);
+  const rawErrorToSpill = options?.spillError ?? rawError;
+
   const viewOutput = cappedOutput.text;
   const viewError = cappedError.text;
   const {
@@ -352,12 +357,14 @@ export function formatOutputAndErrorView(
     errorBudget,
     needsTruncation: needsBudgetTruncation,
   } = splitOutputErrorBudgets(viewOutput.length, viewError.length, maxViewChars);
-  const anyLineCapped = cappedOutput.truncated || cappedError.truncated;
-  if (!needsBudgetTruncation && !anyLineCapped) {
+  const anyLineCapped = cappedOutput.truncated || cappedError.truncated || preCappedErrorLines > 0;
+  const anyTruncated = needsBudgetTruncation || anyLineCapped || preTruncatedError;
+  if (!anyTruncated) {
     return { outputText: viewOutput, errorText: viewError, truncated: false, fullOutputPath: undefined };
   }
 
-  const rawToSpill = rawOutput && rawError ? `${rawOutput}\n${rawError}` : (rawOutput || rawError);
+  const rawToSpill =
+    rawOutput && rawErrorToSpill ? `${rawOutput}\n${rawErrorToSpill}` : (rawOutput || rawErrorToSpill);
   const { fullOutputPath, spillSuffix } = spill(rawToSpill);
 
   const outputBudgetTruncated = viewOutput.length > outputBudget;
@@ -378,14 +385,19 @@ export function formatOutputAndErrorView(
       ).text
     : viewError;
 
-  if (!outputBudgetTruncated && !errorBudgetTruncated && anyLineCapped) {
-    const totalCapped = cappedOutput.cappedLines + cappedError.cappedLines;
-    const lineWord = totalCapped === 1 ? "1 line" : `${totalCapped} lines`;
-    const capNotice = `[Long lines truncated: ${lineWord} exceeded ${maxLineChars} characters${spillSuffix}]`;
-    if (cappedError.truncated) {
-      errorText = errorText ? `${errorText}\n${capNotice}` : capNotice;
-    } else {
-      outputText = outputText ? `${outputText}\n${capNotice}` : capNotice;
+  if (!outputBudgetTruncated && !errorBudgetTruncated) {
+    if (preTruncatedError) {
+      const notice = `[Error truncated${spillSuffix}]`;
+      errorText = errorText ? `${errorText}\n${notice}` : notice;
+    } else if (anyLineCapped) {
+      const totalCapped = cappedOutput.cappedLines + cappedError.cappedLines + preCappedErrorLines;
+      const lineWord = totalCapped === 1 ? "1 line" : `${totalCapped} lines`;
+      const capNotice = `[Long lines truncated: ${lineWord} exceeded ${maxLineChars} characters${spillSuffix}]`;
+      if (cappedError.truncated || preCappedErrorLines > 0) {
+        errorText = errorText ? `${errorText}\n${capNotice}` : capNotice;
+      } else {
+        outputText = outputText ? `${outputText}\n${capNotice}` : capNotice;
+      }
     }
   }
 

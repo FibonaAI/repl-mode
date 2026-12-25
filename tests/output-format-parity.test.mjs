@@ -165,3 +165,67 @@ test("formatOutputAndErrorView strips ANSI, caps long lines with raw spill, and 
 	assert.match(bothTrunc.outputText, /Output truncated:.*Full output saved to: \/tmp\/both\.txt/);
 	assert.doesNotMatch(bothTrunc.outputText, /Long lines truncated:/);
 });
+
+test("formatOutputAndErrorView preserves pre-truncated subprocess raw streams and propagates truncation state", () => {
+	// Pre-capped subprocess line (e.g. 4,000-10,000 chars) still spills raw stream and sets truncated=true.
+	const spilled = [];
+	const preCapped = piFmt.formatOutputAndErrorView(
+		"",
+		"Error: failed\nstdout:\nHEAD [... 2000 characters omitted ...] TAIL",
+		50_000,
+		(raw) => {
+			spilled.push(raw);
+			return { fullOutputPath: "/tmp/sub-cap.txt", spillSuffix: ". Full output saved to: /tmp/sub-cap.txt" };
+		},
+		4_000,
+		{
+			spillError: "Error: failed\nstdout:\n\x1b[31mHEAD_FULL_MID_TAIL\x1b[0m",
+			preCappedErrorLines: 1,
+		},
+	);
+	assert.equal(preCapped.truncated, true);
+	assert.equal(preCapped.fullOutputPath, "/tmp/sub-cap.txt");
+	assert.equal(spilled[0], "Error: failed\nstdout:\n\x1b[31mHEAD_FULL_MID_TAIL\x1b[0m");
+	assert.match(preCapped.errorText, /\[Long lines truncated: 1 line exceeded 4000 characters\. Full output saved to: \/tmp\/sub-cap\.txt\]/);
+
+	// Pre-truncated subprocess stream (>10,000 chars) spills raw stream and appends error truncated notice.
+	const spilledStream = [];
+	const preStream = piFmt.formatOutputAndErrorView(
+		"",
+		"Error: failed\nstdout:\nL1\n[... 5000 characters omitted ...]\nL200",
+		50_000,
+		(raw) => {
+			spilledStream.push(raw);
+			return { fullOutputPath: "/tmp/sub-stream.txt", spillSuffix: ". Full output saved to: /tmp/sub-stream.txt" };
+		},
+		4_000,
+		{
+			spillError: "Error: failed\nstdout:\nL1\nFULL_MIDDLE\nL200",
+			preTruncatedError: true,
+		},
+	);
+	assert.equal(preStream.truncated, true);
+	assert.equal(preStream.fullOutputPath, "/tmp/sub-stream.txt");
+	assert.equal(spilledStream[0], "Error: failed\nstdout:\nL1\nFULL_MIDDLE\nL200");
+	assert.match(preStream.errorText, /\[Error truncated\. Full output saved to: \/tmp\/sub-stream\.txt\]/);
+
+	// When output triggers budget truncation, spill file still gets the un-capped spillError.
+	const spilledBoth = [];
+	const both = piFmt.formatOutputAndErrorView(
+		"OUT_" + "x".repeat(500),
+		"Error: failed\nstdout:\nSHORT_VIEW",
+		200,
+		(raw) => {
+			spilledBoth.push(raw);
+			return { fullOutputPath: "/tmp/sub-both.txt", spillSuffix: ". Full output saved to: /tmp/sub-both.txt" };
+		},
+		4_000,
+		{
+			spillError: "Error: failed\nstdout:\nFULL_UNTRUNCATED_STREAM",
+			preCappedErrorLines: 1,
+		},
+	);
+	assert.equal(both.truncated, true);
+	assert.match(spilledBoth[0], /FULL_UNTRUNCATED_STREAM/);
+	assert.doesNotMatch(both.errorText, /Long lines truncated:/);
+});
