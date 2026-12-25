@@ -18,6 +18,7 @@ import {
 	DEFAULT_REPL_MODE,
 	getDefaultReplEnvDir,
 	getDefaultReplOutputDir,
+	getDefaultReplOutputsRoot,
 	REPL_DATA_DIR_NAME,
 	REPL_MODE_FLAG,
 	REPL_TOOL_PROTOCOL_FLAG,
@@ -36,6 +37,7 @@ import {
 	TOOL_SEARCH_TOOL_NAME,
 } from "./loadout.ts";
 import { NodeReplRuntime } from "./node-repl.ts";
+import { scheduleOutputCleanup } from "./output-cleanup.ts";
 import {
 	buildCodemodeDescription,
 	buildModelReference,
@@ -67,6 +69,7 @@ export {
 	DEFAULT_REPL_MODE,
 	getDefaultReplEnvDir,
 	getDefaultReplOutputDir,
+	getDefaultReplOutputsRoot,
 	REPL_DATA_DIR_NAME,
 	REPL_MODE_FLAG,
 	REPL_TOOL_PROTOCOL_FLAG,
@@ -90,12 +93,24 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 
 		let runtime: NodeReplRuntime | undefined;
 		let runtimeCwd: string | undefined;
+		let activeOutputDir: string | undefined;
 		let idleExitNoticePending = false;
 		let pendingResetReason: string | undefined = "new Pi process started";
 		let pendingMemoryWarning: MemoryWarningInfo | undefined;
 		let resetNoticeSentForCurrentState = false;
 		let listedDirectTools: Set<string> | undefined;
 		let supportsPromptSections: boolean | undefined;
+
+		function triggerOutputsCleanup(outputDir?: string): void {
+			const outputsRoot = config.resolveManagedOutputsRoot();
+			if (!outputsRoot) return;
+			const preserveDirs: string[] = [];
+			if (outputDir) preserveDirs.push(outputDir);
+			if (activeOutputDir) preserveDirs.push(activeOutputDir);
+			if (runtime && !runtime.closed) preserveDirs.push(runtime.outputDir);
+			if (preserveDirs.length === 0) return;
+			void scheduleOutputCleanup(outputsRoot, { preserveDirs });
+		}
 
 		function handleUnexpectedExit(reason: string): void {
 			pendingResetReason = reason;
@@ -128,17 +143,21 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 				: undefined;
 			closeRuntime(resetReason);
 			runtimeCwd = targetCwd;
+			const outputDir = config.resolveOutputDir(ctx);
+			activeOutputDir = outputDir;
 			runtime = new NodeReplRuntime({
 				cwd: targetCwd,
 				envDir: targetEnvDir,
-				outputDir: config.resolveOutputDir(ctx),
+				outputDir,
 				defaultTimeout: config.getEffectiveDefaultTimeout(),
 				maxMemoryMiB: config.getEffectiveMaxMemoryMiB(),
 				memoryWarningRatio: config.getEffectiveMemoryWarningRatio(),
 				maxViewChars: config.getEffectiveMaxViewChars(),
 				maxLineChars: config.getEffectiveMaxLineChars(),
 				onUnexpectedExit: handleUnexpectedExit,
+				onOutputWritten: () => triggerOutputsCleanup(outputDir),
 			});
+			triggerOutputsCleanup(outputDir);
 			return runtime;
 		}
 
@@ -356,6 +375,8 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 			const sessionId = resolveSessionId(ctx);
 			const targetCwd = resolve(ctx.cwd || process.cwd());
 			const outputDir = config.resolveOutputDir(ctx);
+			activeOutputDir = outputDir;
+			triggerOutputsCleanup(outputDir);
 			config.warnInvalidModeFlag(ctx);
 
 			const handoff = takeReloadHandoff(sessionId);
@@ -378,6 +399,7 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 					runtime = handoff.runtime;
 					runtimeCwd = targetCwd;
 					runtime.setOnUnexpectedExit(handleUnexpectedExit);
+					runtime.setOnOutputWritten(() => triggerOutputsCleanup(outputDir));
 					pendingResetReason = undefined;
 					resetNoticeSentForCurrentState = false;
 					return;
@@ -504,6 +526,7 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 				runtime = undefined;
 				runtimeCwd = undefined;
 				handedOff.setOnUnexpectedExit(undefined);
+				handedOff.setOnOutputWritten(undefined);
 
 				storeReloadHandoff(sessionId, {
 					runtime: handedOff,

@@ -17,16 +17,15 @@ Package-specific guidance for `pi/`. See root `AGENTS.md` for the shared cross-p
 - `src/loadout.ts` — Single-source-of-truth mode filtering (`isExposedReplTool`), `<codemode>` section builder (`prepareReplCodemodeSection` / `createReplCodemodeSection`), `prepareReplLoadout`, Pi 1.11+ `directCallError` (`getReplDirectCallError`), `DEFAULT_CODEMODE_INLINE_BUDGET = 0`, reach fallback (`getScriptReach`), and `PURE_EXCLUDED_BUILTIN_TOOLS`.
 - `src/bridge.ts` — Runtime `tools.*` bridge, catalog cache, nested call recorder, pending namespace tracker, and `api()` / `searchTools()` / `describeTool()` / `describeNamespace()`.
 - `src/node-repl.ts` — Parent-side REPL process manager (`NodeReplRuntime`): child spawning, IPC framing, busy rejection, non-destructive timeout/abort escalation, output truncation/spilling, and crash recovery.
-- `src/node-repl-child.mjs` — Isolated child process running `node:repl`: top-level `await`, `$REPL_ENV`-first module resolution, `image()` / output capture, `Recoverable` error unwrapping, writable `crypto` rebinding, and `SIGINT`-based synchronous interruption.
-- `src/tools-proxy.mjs` — Child-side guarded `models` / `tools` / namespace / pending-namespace proxy and discovery globals (`ALL_TOOLS`, `api`, `searchTools`, `describeTool`, `describeNamespace`).
-- `src/repl-memory.ts` — Child RSS limit config and external sampler.
-- `src/output-format.mjs` — Shared ANSI stripping, carriage-return progress-bar collapsing, per-line length capping (with caret-window alignment), and 1/3-head + 2/3-tail line-boundary middle truncation used by both parent and child.
+- `src/node-repl-child.ts` — Isolated child process running `node:repl`: top-level `await`, `$REPL_ENV`-first module resolution, writable `crypto` rebinding, and `SIGINT`-based synchronous interruption (reusing `src/repl-child-helpers.ts`).
+- `src/tools-proxy.ts` — Child-side guarded `models` / `tools` / namespace / pending-namespace proxy and discovery globals (`ALL_TOOLS`, `api`, `searchTools`, `describeTool`, `describeNamespace`).
+- `src/prompt-core.ts`, `src/repl-child-helpers.ts`, `src/repl-process.ts`, `src/repl-memory.ts`, `src/output-format.ts`, `src/output-cleanup.ts` — Generated verbatim from `shared/*.ts` (`npm run sync:shared`). Do not edit directly.
 - `src/images.ts` — Save and deduplicate original bytes first, then prepare inline previews via Pi’s synced `processImage` (omitting undecodable/oversized previews when `autoResize` is enabled, or unconvertible BMPs, without losing the saved original path).
 - `src/renderer.ts` — Pi TUI call/result renderers (`replRenderers`).
 - `scripts/sync-pi-codemode.mjs` — Syncs / checks (`--check`) `src/vendor/pi-codemode/` against an installed Pi release (not published to npm).
 - `scripts/smoke-live.mjs` — Opt-in automated live-API smoke runner driving the real `pi` CLI (`--mode json`) and stdio MCP fixture against a real LLM API (`npm --prefix pi run test:smoke`).
 - `tests/extension.test.mjs` — End-to-end Pi `AgentSession` integration tests covering modes, settings/flags, loadout, deferred/pending namespaces, `api()`, MCP/plugins, `/reload`, `/tree`, compaction, timeouts, and reset notices.
-- `tests/node-repl.test.mjs` — Unit tests for `NodeReplRuntime` and `node-repl-child.mjs`.
+- `tests/node-repl.test.mjs` — Unit tests for `NodeReplRuntime` and `node-repl-child.ts`.
 - `tests/loadout-parity.test.mjs` — Verifies `src/vendor/pi-codemode/` files and `createReplCodemodeSection(..., "only")` match installed Pi byte for byte.
 - `tests/cli-e2e.test.mjs` + `tests/fixtures/mock-mcp-server.mjs` — Deterministic real `pi` CLI (`--mode json`) + real `builtin:mcp` stdio server E2E tests against a local mock OpenAI Responses server.
 
@@ -64,7 +63,7 @@ Package-specific guidance for `pi/`. See root `AGENTS.md` for the shared cross-p
 
 ## Coding & Testing Conventions
 
-- Use tabs for indentation and strict TypeScript types (`verbatimModuleSyntax: true`, explicit `.ts` / `.mjs` / `.js` extensions on relative imports).
+- Use tabs for indentation and strict TypeScript types (`verbatimModuleSyntax: true`, explicit `.ts` / `.js` extensions on relative imports).
 - Keep zero runtime npm dependencies beyond Node.js built-ins and Pi peer dependencies.
 - Tests use Node's built-in `node:test` and `node:assert/strict`.
 - Always run `npm test` from the repository root after changes, and verify `pi --no-extensions -e . --help` when changing flags or entry exports.

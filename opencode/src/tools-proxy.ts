@@ -488,7 +488,7 @@ export function defineToolGlobals(context, { getCatalog, requireActiveBridge, in
     };
   }
 
-  function makeNamespaceProxy(node, displayPrefix, callName) {
+  function makeNamespaceProxy(node: any, displayPrefix: string, callName?: string) {
     const target = () => {};
     return new Proxy(target, {
       apply(_target, _thisArg, argList) {

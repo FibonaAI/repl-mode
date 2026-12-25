@@ -10,12 +10,15 @@ const RELOAD_HANDOFF_TTL_MS = 10_000;
 /** Runtime source files fingerprinted before adopting a live REPL child across `/reload`. */
 const RUNTIME_SOURCE_PATHS = [
 	fileURLToPath(new URL("./node-repl.ts", import.meta.url)),
-	fileURLToPath(new URL("./node-repl-child.mjs", import.meta.url)),
-	fileURLToPath(new URL("./tools-proxy.mjs", import.meta.url)),
+	fileURLToPath(new URL("./node-repl-child.ts", import.meta.url)),
+	fileURLToPath(new URL("./tools-proxy.ts", import.meta.url)),
+	fileURLToPath(new URL("./repl-child-helpers.ts", import.meta.url)),
+	fileURLToPath(new URL("./repl-process.ts", import.meta.url)),
 	fileURLToPath(new URL("./vendor/pi-codemode/names.js", import.meta.url)),
 	fileURLToPath(new URL("./repl-memory.ts", import.meta.url)),
 	fileURLToPath(new URL("./images.ts", import.meta.url)),
-	fileURLToPath(new URL("./output-format.mjs", import.meta.url)),
+	fileURLToPath(new URL("./output-format.ts", import.meta.url)),
+	fileURLToPath(new URL("./output-cleanup.ts", import.meta.url)),
 ];
 
 export interface ReloadHandoffEntry {

@@ -4,9 +4,9 @@
   "description": "An OpenCode v2 plugin that replaces built-in stateless Code Mode with a persistent, process-isolated Bun REPL.",
   "type": "module",
   "license": "MIT",
-  "main": "./index.mjs",
+  "main": "./index.ts",
   "exports": {
-    ".": "./index.mjs"
+    ".": "./index.ts"
   },
   "keywords": [
     "opencode",
@@ -16,7 +16,7 @@
     "codemode"
   ],
   "files": [
-    "index.mjs",
+    "index.ts",
     "src",
     "README.md",
     "CHANGELOG.md",

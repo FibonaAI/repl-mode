@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
@@ -3641,4 +3641,70 @@ test("replMode.maxLineChars configures per-line capping, disables at 0 across /r
 	const badResult = bad.session.messages.filter((m) => m.role === "toolResult")[0];
 	assert.equal(badResult.isError, true);
 	assert.match(messageText(badResult), /replMode\.maxLineChars must be a non-negative integer/);
+});
+
+test("pi-repl-mode cleans stale sibling output dirs on session_start while preserving active session and custom outputDir siblings", async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "pi-repl-ext-cleanup-"));
+	const agentDir = join(root, "agent");
+	const cwd = join(root, "workspace");
+	mkdirSync(agentDir, { recursive: true });
+	mkdirSync(cwd, { recursive: true });
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+
+	const outputsRoot = join(agentDir, "pi-repl-mode", "outputs");
+	const staleDir = join(outputsRoot, "stale-old-session");
+	mkdirSync(staleDir, { recursive: true });
+	writeFileSync(join(staleDir, "pi-repl-old.txt"), "stale-data");
+	const tenDaysAgo = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
+	utimesSync(staleDir, tenDaysAgo, tenDaysAgo);
+
+	const { session } = await createTestSession(t, {
+		agentDir,
+		cwd,
+		settings: { replMode: { mode: "pure", maxViewChars: 200 } },
+		steps: [
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-cleanup-1",
+						name: "codemode",
+						arguments: {
+							code: `console.log("x".repeat(400)); image(Buffer.from("${TINY_PNG_BASE64}", "base64"));`,
+						},
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "done" }], stopReason: "stop" },
+		],
+	});
+
+	const deadline = Date.now() + 3000;
+	while (existsSync(staleDir) && Date.now() < deadline) {
+		await new Promise((r) => setTimeout(r, 20));
+	}
+	assert.equal(existsSync(staleDir), false, "stale sibling output dir should be cleaned up asynchronously");
+
+	await session.prompt("spill and save image", { expandPromptTemplates: false });
+	const toolResult = session.messages.find((m) => m.role === "toolResult" && m.toolName === "codemode");
+	assert.ok(toolResult?.details?.fullOutputPath);
+	assert.equal(existsSync(toolResult.details.fullOutputPath), true);
+	assert.equal(toolResult.details.savedImages?.length, 1);
+	assert.equal(existsSync(toolResult.details.savedImages[0]), true);
+
+	// Custom outputDir must never touch sibling directories in its parent.
+	const customParent = join(root, "custom-parent");
+	const customSibling = join(customParent, "do-not-touch");
+	mkdirSync(customSibling, { recursive: true });
+	writeFileSync(join(customSibling, "keep.txt"), "keep");
+	utimesSync(customSibling, tenDaysAgo, tenDaysAgo);
+
+	await createTestSession(t, {
+		agentDir,
+		cwd,
+		settings: { replMode: { mode: "pure", outputDir: join(customParent, "custom-out") } },
+	});
+	await new Promise((r) => setTimeout(r, 100));
+	assert.equal(existsSync(customSibling), true, "custom outputDir must not delete sibling dirs");
 });

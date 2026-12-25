@@ -880,7 +880,7 @@ test("Node REPL collapses bare CR progress frames, preserves CRLF & raw spill, a
 
 test("Node REPL fails fast without spawning when child script is missing on disk", async (t) => {
 	const unexpectedExits = [];
-	const missingPath = join(tmpdir(), "pi-repl-missing-dir-does-not-exist", "node-repl-child.mjs");
+	const missingPath = join(tmpdir(), "pi-repl-missing-dir-does-not-exist", "node-repl-child.ts");
 	const { runtime } = createRuntime(t, {
 		childScriptPath: missingPath,
 		onUnexpectedExit: (reason) => unexpectedExits.push(reason),
@@ -1225,4 +1225,27 @@ test("Node REPL preserves raw subprocess streams for spilling and propagates tru
 	assert.doesNotMatch(bigMultiText, /MIDDLE_LINE_125/);
 	assert.match(bigMultiText, /\[Error truncated\. Full output saved to:/);
 	assert.match(readFileSync(bigMultiline.details.fullOutputPath, "utf8"), /MIDDLE_LINE_125/);
+});
+
+test("NodeReplRuntime triggers onOutputWritten on spill and saved image, not on normal cells", async (t) => {
+	let writeCount = 0;
+	const { runtime } = createRuntime(t, {
+		maxViewChars: 200,
+		onOutputWritten: () => {
+			writeCount += 1;
+		},
+	});
+
+	const small = await runtime.execute('console.log("hello");');
+	assert.equal(small.isError, undefined);
+	assert.equal(writeCount, 0);
+
+	const spilled = await runtime.execute('console.log("x".repeat(500));');
+	assert.equal(spilled.details.truncated, true);
+	assert.ok(spilled.details.fullOutputPath);
+	assert.equal(writeCount, 1);
+
+	const imgCell = await runtime.execute(`image(Buffer.from("${TINY_PNG_BASE64}", "base64"));`);
+	assert.equal(imgCell.details.savedImages?.length, 1);
+	assert.equal(writeCount, 2);
 });

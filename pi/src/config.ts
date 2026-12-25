@@ -31,8 +31,12 @@ export function getDefaultReplEnvDir(): string {
 	return join(getAgentDir(), REPL_DATA_DIR_NAME, "env");
 }
 
+export function getDefaultReplOutputsRoot(): string {
+	return join(getAgentDir(), REPL_DATA_DIR_NAME, "outputs");
+}
+
 export function getDefaultReplOutputDir(sessionId: string): string {
-	return join(getAgentDir(), REPL_DATA_DIR_NAME, "outputs", sessionId || "session");
+	return join(getDefaultReplOutputsRoot(), sessionId || "session");
 }
 
 export interface ReplModeExtensionOptions {
@@ -176,12 +180,19 @@ export function createReplConfig(pi: ExtensionAPI, options: ReplModeExtensionOpt
 		return ensureReplEnv();
 	}
 
-	function resolveOutputDir(ctx: ExtensionContext): string {
+	function getConfiguredOutputDir(): string | undefined {
 		const settingsOutputDir = getReplModeSettings()?.outputDir;
 		const configuredSettingsOutputDir = typeof settingsOutputDir === "string" ? settingsOutputDir.trim() : "";
 		const configured = options.outputDir?.trim() || configuredSettingsOutputDir;
-		if (configured) return resolve(configured);
-		return resolve(getDefaultReplOutputDir(resolveSessionId(ctx)));
+		return configured ? resolve(configured) : undefined;
+	}
+
+	function resolveOutputDir(ctx: ExtensionContext): string {
+		return getConfiguredOutputDir() ?? resolve(getDefaultReplOutputDir(resolveSessionId(ctx)));
+	}
+
+	function resolveManagedOutputsRoot(): string | undefined {
+		return getConfiguredOutputDir() ? undefined : resolve(getDefaultReplOutputsRoot());
 	}
 
 	function useFreeform(): boolean {
@@ -213,7 +224,7 @@ export function createReplConfig(pi: ExtensionAPI, options: ReplModeExtensionOpt
 	}
 
 	function getEffectiveMaxMemoryMiB(): number {
-		return resolveMaxMemoryMiB(options.maxMemoryMiB ?? getReplModeSettings()?.maxMemoryMiB);
+		return resolveMaxMemoryMiB(options.maxMemoryMiB ?? getReplModeSettings()?.maxMemoryMiB, "replMode.maxMemoryMiB");
 	}
 
 	function getSafeMaxMemoryMiB(): number {
@@ -229,7 +240,7 @@ export function createReplConfig(pi: ExtensionAPI, options: ReplModeExtensionOpt
 			options.memoryWarningRatio !== undefined
 				? options.memoryWarningRatio
 				: getReplModeSettings()?.memoryWarningRatio;
-		return resolveMemoryWarningRatio(raw);
+		return resolveMemoryWarningRatio(raw, "replMode.memoryWarningRatio");
 	}
 
 	function getEffectiveMaxViewChars(): number {
@@ -296,6 +307,7 @@ export function createReplConfig(pi: ExtensionAPI, options: ReplModeExtensionOpt
 		resolveActiveEnvDir,
 		clearAppliedReplEnv,
 		resolveOutputDir,
+		resolveManagedOutputsRoot,
 		useFreeform,
 		getEffectiveMode,
 		getEffectiveInlineBudget,

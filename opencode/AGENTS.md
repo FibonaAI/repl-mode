@@ -4,20 +4,19 @@ Package-specific guidance for `opencode/`. See root `AGENTS.md` for the shared c
 
 ## Overview
 
-`opencode-repl-mode` is an OpenCode v2 plugin (`2.4+`) written in plain ESM `.mjs`, running a persistent, process-isolated REPL on OpenCode's embedded Bun (`BUN_BE_BUN=1`). Zero npm dependencies.
+`opencode-repl-mode` is an OpenCode v2 plugin (`2.4+`) written in TypeScript (`.ts`), running directly on OpenCode's embedded Bun (`BUN_BE_BUN=1`, no build step, zero runtime npm dependencies; `@opencode/plugin` types live in root `devDependencies` as type-only imports).
 
 ## Layout
 
-- `index.mjs` / `src/index.mjs` — Plugin entry (`createReplModePlugin`): option normalization, tool folding per mode (`PURE_EXCLUDED_BUILTIN_TOOLS` = `read`, `edit`, `patch`, `write`, `shell`, `grep`, `glob`), fixed-description `codemode` registration through `ctx.tool.transform`, in-place `core/codemode` replacement in `input.system` (`replaceBuiltInCodeModeInSystem`, preserving sibling `core/skill-guidance` / `core/instructions` / `core/date` / `core/environment` blocks), nested media attachment forwarding, reset and compaction notices.
-- `src/prompt.mjs` — Prompt copy mirroring `pi/src/prompt.ts`.
-- `src/declarations.mjs` — OpenCode 2.6-aligned TypeScript signature renderer (JSDoc comments, constraint tags, `Promise<Output>`) and `# Code Mode` system section builder (`## Tools`, `Other tools`, `## Namespaces`).
-- `src/bridge.mjs` — Tool catalog (Effect Schema / JSON Schema, `options.codemode` object metadata, `DEFAULT_INLINE_BUDGET = 0`), `tools.*` bridge returning structured `result.output` and enforcing third-party plugin permissions.
-- `src/bun-repl.mjs` — Parent-side `BunReplRuntime`: spawn, IPC, busy guard, cancel-then-kill interrupts, memory resets, output spilling.
-- `src/bun-repl-child.mjs` — Child running `node:repl` under Bun, with the `_handleError` hook (Bun routes cell errors there without calling the eval callback) and IPC `cancel`.
-- `src/tools-proxy.mjs` — Child-side guarded `tools` / dot-namespace proxy (flat, `tools.<ns>.<name>`, unambiguous loose case/punctuation routing, `tools.search` alias) and OpenCode 2.6-aligned synchronous BM25F `search(...)` global.
-- `src/output-format.mjs` — Shared ANSI stripping, carriage-return progress-bar collapsing, per-line length capping (with caret-window alignment), and 1/3-head + 2/3-tail line-boundary middle truncation used by both parent and child.
-- `src/images.mjs` — Image capture validation and multimodal result formatting.
-- `src/repl-memory.mjs` — Child RSS limit config and external sampler.
+- `index.ts` / `src/index.ts` — Plugin entry (`createReplModePlugin`): option normalization, tool folding per mode (`PURE_EXCLUDED_BUILTIN_TOOLS` = `read`, `edit`, `patch`, `write`, `shell`, `grep`, `glob`), fixed-description `codemode` registration through `ctx.tool.transform`, in-place `core/codemode` replacement in `input.system` (`replaceBuiltInCodeModeInSystem`, preserving sibling `core/skill-guidance` / `core/instructions` / `core/date` / `core/environment` blocks), nested media attachment forwarding, reset and compaction notices.
+- `src/prompt.ts` — OpenCode prompt config built from `src/prompt-core.ts`.
+- `src/declarations.ts` — OpenCode 2.6-aligned TypeScript signature renderer (JSDoc comments, constraint tags, `Promise<Output>`) and `# Code Mode` system section builder (`## Tools`, `Other tools`, `## Namespaces`).
+- `src/bridge.ts` — Tool catalog (Effect Schema / JSON Schema, `options.codemode` object metadata, `DEFAULT_INLINE_BUDGET = 0`), `tools.*` bridge returning structured `result.output` and enforcing third-party plugin permissions.
+- `src/bun-repl.ts` — Parent-side `BunReplRuntime`: spawn, IPC, busy guard, cancel-then-kill interrupts, memory resets, output spilling.
+- `src/bun-repl-child.ts` — Child running `node:repl` under Bun, with the `_handleError` hook (Bun routes cell errors there without calling the eval callback) and IPC `cancel` (reusing `src/repl-child-helpers.ts`).
+- `src/tools-proxy.ts` — Child-side guarded `tools` / dot-namespace proxy (flat, `tools.<ns>.<name>`, unambiguous loose case/punctuation routing, `tools.search` alias) and OpenCode 2.6-aligned synchronous BM25F `search(...)` global.
+- `src/images.ts` — Image capture validation and multimodal result formatting.
+- `src/prompt-core.ts`, `src/repl-child-helpers.ts`, `src/repl-process.ts`, `src/repl-memory.ts`, `src/output-format.ts`, `src/output-cleanup.ts` — Generated verbatim from `shared/*.ts` (`npm run sync:shared`). Do not edit directly.
 - `tests/bun-repl.test.mjs` — Runtime unit tests.
 - `tests/plugin.test.mjs` + `tests/fixtures/mock-mcp-server.mjs` — End-to-end tests that run a real OpenCode binary (2.4+ / 2.6+) with stdio MCP servers, permission rules, and experimental flags against a mock Responses server.
 - `scripts/smoke-live.mjs` — Opt-in automated live-API smoke runner (`npm --prefix opencode run test:smoke`).
@@ -43,6 +42,6 @@ Package-specific guidance for `opencode/`. See root `AGENTS.md` for the shared c
 
 ## Coding & Testing Conventions
 
-- Use two-space indentation, plain ESM (`.mjs`), and zero npm dependencies.
+- Use two-space indentation, TypeScript (`.ts`, type-only imports for `@opencode/plugin`), and zero runtime npm dependencies.
 - Tests use `node:test` and must run serially (`--test-concurrency=1`) because the end-to-end tests are timing-sensitive.
-- Always run `npm test` from the repository root after changes (especially `tests/prompt-parity.test.mjs` when touching `src/prompt.mjs`).
+- Always run `npm test` and `npm run typecheck` from the repository root after changes (especially `tests/prompt-parity.test.mjs` and `tests/shared-parity.test.mjs`).

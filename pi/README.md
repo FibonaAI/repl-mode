@@ -74,7 +74,7 @@ Inside `codemode`, Pi built-in, MCP, and extension tools are called via `tools.<
 | `memoryWarningRatio` | `0.8` | Soft RSS warning threshold as a fraction of `maxMemoryMiB` in `(0, 1]`. Set `0` or `null` to disable. |
 | `allowPackageInstall` | `false` | Allow package installs in `$REPL_ENV`. |
 | `envDir` | `<agentDir>/pi-repl-mode/env` | Directory for REPL packages. |
-| `outputDir` | `<agentDir>/pi-repl-mode/outputs/<sessionId>` | Directory for saved output and images. |
+| `outputDir` | `<agentDir>/pi-repl-mode/outputs/<sessionId>` | Directory for saved output and images. Old default session directories are pruned automatically (7-day TTL, 100 MiB cap). |
 
 ### CLI flags
 
