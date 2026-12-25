@@ -523,3 +523,51 @@ test("shared output-cleanup: cross-process active leases protect live siblings a
 		assert.equal(readdirSync(join(freshRoot, cleanup.ACTIVE_LEASES_DIR_NAME)).length, 0, pkg);
 	}
 });
+
+test("shared output-cleanup: rejects symlinked output root and symlinked .active directory", async (t) => {
+	const base = mkdtempSync(join(tmpdir(), "repl-cleanup-symroot-"));
+	t.after(() => rmSync(base, { recursive: true, force: true }));
+
+	for (const [pkg, cleanup] of [["pi", piCleanup], ["opencode", ocCleanup]]) {
+		const now = Date.now();
+		const externalTarget = join(base, pkg, "external-target");
+		const externalOldSubdir = makeSessionDir(externalTarget, "old-important-dir", {
+			sizeBytes: 4000,
+			ageMs: 30 * DAY_MS,
+			now,
+		});
+		const symlinkedOutputsRoot = join(base, pkg, "outputs");
+		symlinkSync(externalTarget, symlinkedOutputsRoot);
+
+		// Neither TTL nor size-cap cleanup may follow a symlinked outputs/ root.
+		const res = await cleanup.cleanupOutputDirs(symlinkedOutputsRoot, {
+			ttlMs: 7 * DAY_MS,
+			maxBytes: 100,
+			now,
+		});
+		assert.deepEqual(res, { scannedDirs: 0, deletedDirs: 0, deletedBytes: 0, remainingBytes: 0, errors: 0 }, pkg);
+		assert.equal(existsSync(externalOldSubdir), true, `${pkg}: symlinked output root target must never be pruned`);
+
+		// Leases must also refuse to write .active/ inside a symlinked outputs/ root.
+		const lease = cleanup.createOutputDirLease(symlinkedOutputsRoot);
+		t.after(() => lease.release());
+		lease.update([join(symlinkedOutputsRoot, "sess-1")], { createIfMissing: true });
+		assert.equal(existsSync(join(externalTarget, cleanup.ACTIVE_LEASES_DIR_NAME)), false, pkg);
+
+		// Symlinked .active/ directory inside a real root must not be followed for lease writes or orphan deletion.
+		const realRoot = join(base, pkg, "real-outputs");
+		mkdirSync(realRoot, { recursive: true });
+		const externalLeases = join(base, pkg, "external-leases");
+		mkdirSync(externalLeases, { recursive: true });
+		const externalLeaseFile = join(externalLeases, "999999-1.json");
+		writeFileSync(externalLeaseFile, JSON.stringify({ pid: 999999, dirs: [join(realRoot, "sess-x")] }));
+		symlinkSync(externalLeases, join(realRoot, cleanup.ACTIVE_LEASES_DIR_NAME));
+
+		const realLease = cleanup.createOutputDirLease(realRoot);
+		t.after(() => realLease.release());
+		realLease.update([join(realRoot, "sess-new")], { createIfMissing: true });
+		assert.equal(existsSync(realLease.leasePath), false, pkg);
+		await cleanup.cleanupOutputDirs(realRoot, { ttlMs: 7 * DAY_MS, now });
+		assert.equal(existsSync(externalLeaseFile), true, `${pkg}: symlinked .active dir must not be followed`);
+	}
+});

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { lstat, readdir, readFile, realpath, rm } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
@@ -108,6 +108,15 @@ function isStrictlyInside(parentPath: string, targetPath: string): boolean {
 	return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
+function isNonDirectoryOrSymlinkSync(targetPath: string): boolean {
+	try {
+		const stat = lstatSync(targetPath);
+		return stat.isSymbolicLink() || !stat.isDirectory();
+	} catch {
+		return false;
+	}
+}
+
 function canonicalizePathSync(targetPath: string): string {
 	const resolved = resolve(targetPath);
 	try {
@@ -180,6 +189,10 @@ export function createOutputDirLease(rootDir: string): OutputDirLease {
 				return;
 			}
 
+			if (isNonDirectoryOrSymlinkSync(resolvedRoot) || isNonDirectoryOrSymlinkSync(leasesDir)) {
+				return;
+			}
+
 			if (!options.createIfMissing && !anyTargetExists && !existsSync(resolvedRoot)) {
 				return;
 			}
@@ -238,6 +251,14 @@ async function buildPreservedPaths(preserveDirs?: Iterable<string>): Promise<Set
 async function readLiveLeasePaths(resolvedRoot: string): Promise<Set<string>> {
 	const preserved = new Set<string>();
 	const leasesDir = join(resolvedRoot, ACTIVE_LEASES_DIR_NAME);
+	let leasesStat;
+	try {
+		leasesStat = await lstat(leasesDir);
+	} catch {
+		return preserved;
+	}
+	if (leasesStat.isSymbolicLink() || !leasesStat.isDirectory()) return preserved;
+
 	let entries;
 	try {
 		entries = await readdir(leasesDir, { withFileTypes: true });
@@ -358,6 +379,19 @@ export async function cleanupOutputDirs(
 	const maxBytes = resolveLimit(options.maxBytes, DEFAULT_OUTPUT_MAX_BYTES);
 	const now = typeof options.now === "number" && Number.isFinite(options.now) ? options.now : Date.now();
 
+	let rootStat;
+	try {
+		rootStat = await lstat(resolvedRoot);
+	} catch (error) {
+		if (!isEnoent(error)) result.errors += 1;
+		return result;
+	}
+	if (rootStat.isSymbolicLink()) return result;
+	if (!rootStat.isDirectory()) {
+		result.errors += 1;
+		return result;
+	}
+
 	let entries;
 	try {
 		entries = await readdir(resolvedRoot, { withFileTypes: true });
@@ -401,8 +435,16 @@ export async function cleanupOutputDirs(
 		});
 	}
 
-	// Re-check cross-process leases right before deleting a candidate to narrow TOCTOU races.
+	// Re-check root/target symlinks and cross-process leases right before deleting a candidate.
 	const tryRemoveCandidate = async (dir: ScannedOutputDir): Promise<"deleted" | "preserved" | "error"> => {
+		const currentRootStat = await lstat(resolvedRoot).catch(() => undefined);
+		if (!currentRootStat || currentRootStat.isSymbolicLink() || !currentRootStat.isDirectory()) {
+			return "preserved";
+		}
+		const currentDirStat = await lstat(dir.path).catch(() => undefined);
+		if (currentDirStat && (currentDirStat.isSymbolicLink() || !currentDirStat.isDirectory())) {
+			return "preserved";
+		}
 		const latestLeases = await readLiveLeasePaths(resolvedRoot);
 		if (isDirPreserved(dir.path, dir.realPath, latestLeases)) {
 			dir.preserved = true;
