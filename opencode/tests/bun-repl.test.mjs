@@ -1219,3 +1219,88 @@ test("BunReplRuntime fails fast without spawning when child script is missing on
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("BunReplRuntime preserves timeout/abort reason and cleans up detached process group when child exits during interrupt", { skip: !BUN_BIN || process.platform === "win32" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "oc-repl-int-exit-"));
+  const runtime = new BunReplRuntime({ cwd: dir, bunBin: BUN_BIN, outputDir: join(dir, "out") });
+
+  function isPidAlive(pid) {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (error) {
+      return error?.code !== "ESRCH";
+    }
+  }
+
+  async function waitForPidFile(filePath) {
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline) {
+      if (existsSync(filePath)) {
+        const parsed = Number(readFileSync(filePath, "utf8").trim());
+        if (Number.isInteger(parsed) && parsed > 0) return parsed;
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    throw new Error(`Timed out waiting for PID file: ${filePath}`);
+  }
+
+  try {
+    // 1. Timeout interrupt: child dies during interrupt grace window -> timeout reason kept & grandchild cleaned up.
+    const gcFile = join(dir, "timeout-gc.pid");
+    const execPromise = runtime.execute(
+      `const { spawn, spawnSync } = require("node:child_process");
+const gc = spawn(${JSON.stringify(process.execPath)}, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+require("node:fs").writeFileSync(${JSON.stringify(gcFile)}, String(gc.pid));
+spawnSync(${JSON.stringify(process.execPath)}, ["-e", "setTimeout(() => {}, 10000)"]);`,
+      { timeout: 0.12 },
+    );
+    const gcPid = await waitForPidFile(gcFile);
+    const childPid = runtime.child?.pid;
+    assert.ok(childPid);
+    assert.equal(isPidAlive(gcPid), true);
+    await new Promise((r) => setTimeout(r, 200));
+    process.kill(childPid, "SIGTERM");
+
+    const res = await execPromise;
+    assert.equal(res.isError, true);
+    assert.equal(res.details.timedOut, true);
+    assert.equal(res.details.replReset, true);
+    assert.match(res.details.error, /REPL cell timed out after/);
+    assert.doesNotMatch(res.details.error, /exited unexpectedly/);
+    assert.match(res.details.replResetReason, /timed out after.*signal SIGTERM/);
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(isPidAlive(gcPid), false, `Grandchild PID ${gcPid} should be terminated when child exits during interrupt`);
+
+    // 2. Abort interrupt: child dies during interrupt grace window -> abort reason kept & grandchild cleaned up.
+    const abortGcFile = join(dir, "abort-gc.pid");
+    const ac = new AbortController();
+    const abortPromise = runtime.execute(
+      `const { spawn, spawnSync } = require("node:child_process");
+const gc = spawn(${JSON.stringify(process.execPath)}, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+require("node:fs").writeFileSync(${JSON.stringify(abortGcFile)}, String(gc.pid));
+spawnSync(${JSON.stringify(process.execPath)}, ["-e", "setTimeout(() => {}, 10000)"]);`,
+      { signal: ac.signal },
+    );
+    const abortGcPid = await waitForPidFile(abortGcFile);
+    const abortChildPid = runtime.child?.pid;
+    assert.ok(abortChildPid);
+    assert.equal(isPidAlive(abortGcPid), true);
+    ac.abort();
+    await new Promise((r) => setTimeout(r, 60));
+    process.kill(abortChildPid, "SIGTERM");
+
+    const abortRes = await abortPromise;
+    assert.equal(abortRes.isError, true);
+    assert.equal(abortRes.details.aborted, true);
+    assert.equal(abortRes.details.replReset, true);
+    assert.match(abortRes.details.error, /REPL cell execution aborted/);
+    assert.doesNotMatch(abortRes.details.error, /exited unexpectedly/);
+    assert.match(abortRes.details.replResetReason, /execution aborted.*signal SIGTERM/);
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(isPidAlive(abortGcPid), false, `Grandchild PID ${abortGcPid} should be terminated when child exits during abort interrupt`);
+  } finally {
+    await runtime.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

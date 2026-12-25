@@ -28,9 +28,10 @@ const CHILD_SCRIPT_PATH = fileURLToPath(new URL("./bun-repl-child.mjs", import.m
 const liveChildPids = new Set();
 let exitHookRegistered = false;
 
-function killProcessTreeSync(pid, signal = "SIGKILL") {
+function killProcessTreeSync(pid, signal = "SIGKILL", groupOnly = false) {
   if (!Number.isInteger(pid) || pid <= 0) return;
   if (process.platform === "win32") {
+    if (groupOnly) return;
     try {
       spawn("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }).unref();
     } catch {
@@ -45,6 +46,7 @@ function killProcessTreeSync(pid, signal = "SIGKILL") {
   try {
     process.kill(-pid, signal);
   } catch {
+    if (groupOnly) return;
     try {
       process.kill(pid, signal);
     } catch {
@@ -254,10 +256,11 @@ export class BunReplRuntime {
       this.readyPromise = undefined;
       this.syncedCatalog = undefined;
     }
+    const childExited = target.exitCode !== null || target.signalCode !== null;
     if (target.pid) {
       liveChildPids.delete(target.pid);
-      killProcessTreeSync(target.pid, signal);
-    } else {
+      killProcessTreeSync(target.pid, signal, childExited);
+    } else if (!childExited) {
       try {
         target.kill(signal);
       } catch {
@@ -364,11 +367,16 @@ export class BunReplRuntime {
         clearTimeout(startupTimer);
         rejectReady(new Error(`Failed to spawn Bun REPL child: ${message}`));
       }
-      if (this.activeCell && this.activeCell.child === child) {
-        this.activeCell.finish({
+      const active = this.activeCell;
+      if (active && active.child === child && !active.settled) {
+        const interrupt = active.interrupt;
+        active.finish({
           ok: false,
-          error: `REPL child process error: ${message}`,
-          replResetReason: `REPL child process error: ${message}`,
+          error: interrupt ? interrupt.fallbackError : `REPL child process error: ${message}`,
+          killChild: true,
+          replResetReason: interrupt
+            ? `${interrupt.exitResetReason} (REPL child process error: ${message})`
+            : `REPL child process error: ${message}`,
         });
       }
     });
@@ -389,14 +397,20 @@ export class BunReplRuntime {
         clearTimeout(startupTimer);
         rejectReady(new Error(`Bun REPL child exited before becoming ready (${reason})`));
       }
-      if (this.activeCell && this.activeCell.child === child) {
-        this.activeCell.finish({
+      const active = this.activeCell;
+      if (active && active.child === child && !active.settled) {
+        const interrupt = active.interrupt;
+        active.finish({
           ok: false,
-          error: `REPL child process exited unexpectedly (${reason}).`,
-          replResetReason: `REPL process exited (${reason})`,
+          error: interrupt ? interrupt.fallbackError : `REPL child process exited unexpectedly (${reason}).`,
+          killChild: true,
+          replResetReason: interrupt
+            ? `${interrupt.exitResetReason} (REPL process exited: ${reason})`
+            : `REPL process exited (${reason})`,
         });
-      } else if (isCurrent && !this.closed) {
-        this.onUnexpectedExit?.(`REPL process exited (${reason})`);
+      } else if (isCurrent) {
+        if (child.pid) killProcessTreeSync(child.pid, "SIGKILL", true);
+        if (!this.closed) this.onUnexpectedExit?.(`REPL process exited (${reason})`);
       }
     });
 
@@ -420,7 +434,7 @@ export class BunReplRuntime {
     if (msg.type === "done") {
       const reason = memoryLimitReason(msg.rssBytes, this.maxMemoryMiB);
       if (reason) this._resetForMemory(child, reason);
-      else if (active.interruptError !== undefined) active.finish({ ok: false, error: active.interruptError });
+      else if (active.interrupt !== undefined) active.finish({ ok: false, error: active.interrupt.preservedError });
       else active.finish({ ok: msg.ok, error: msg.error });
     }
   }
@@ -550,9 +564,9 @@ export class BunReplRuntime {
       let timer;
       let killTimer;
       // Ask the child to reject the pending cell (keeps state); kill it if synchronous code ignores the request.
-      const startInterrupt = (preservedError, fallbackError, fallbackResetReason) => {
-        if (active.settled || active.interruptError !== undefined) return;
-        active.interruptError = preservedError;
+      const startInterrupt = (preservedError, fallbackError, fallbackResetReason, exitResetReason) => {
+        if (active.settled || active.interrupt !== undefined) return;
+        active.interrupt = { preservedError, fallbackError, exitResetReason };
         if (timer !== undefined) clearTimeout(timer);
         options.toolBridge?.cancelAll?.();
         const escalate = () =>
@@ -572,6 +586,7 @@ export class BunReplRuntime {
           "REPL cell execution aborted; partial effects may remain, and existing REPL state was preserved.",
           "REPL cell execution aborted.",
           "execution aborted",
+          "execution aborted",
         );
       };
 
@@ -583,7 +598,7 @@ export class BunReplRuntime {
         settled: false,
         aborted: false,
         timedOut: false,
-        interruptError: undefined,
+        interrupt: undefined,
         finish: ({ ok, error, killChild, replResetReason }) => {
           if (active.settled) return;
           active.settled = true;
@@ -681,6 +696,7 @@ export class BunReplRuntime {
             `REPL cell timed out after ${timeoutLabel}; partial effects may remain, and existing REPL state was preserved.`,
             `REPL cell timed out after ${timeoutLabel}.`,
             `timed out after ${timeoutLabel} (REPL did not respond to interrupt)`,
+            `timed out after ${timeoutLabel}`,
           );
         }, timeoutMs);
         timer.unref?.();

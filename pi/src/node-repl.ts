@@ -84,6 +84,12 @@ export interface NodeReplExecuteOptions {
 	imageOptions?: Omit<FinalizeImageOptions, "outputDir">;
 }
 
+interface ActiveInterrupt {
+	preservedError: string;
+	fallbackError: string;
+	exitResetReason: string;
+}
+
 interface ActiveCell {
 	cellId: number;
 	child: ChildProcess;
@@ -92,7 +98,7 @@ interface ActiveCell {
 	settled: boolean;
 	aborted: boolean;
 	timedOut: boolean;
-	interruptError?: string;
+	interrupt?: ActiveInterrupt;
 	finish: (params: {
 		ok: boolean;
 		error?: string;
@@ -133,9 +139,10 @@ function getExitCleanupState(): ExitCleanupState {
 
 const liveChildPids = getExitCleanupState().liveChildPids;
 
-function killProcessTreeSync(pid: number, signal: NodeJS.Signals = "SIGKILL"): void {
+function killProcessTreeSync(pid: number, signal: NodeJS.Signals = "SIGKILL", groupOnly = false): void {
 	if (!Number.isInteger(pid) || pid <= 0) return;
 	if (process.platform === "win32") {
+		if (groupOnly) return;
 		try {
 			spawn("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }).unref();
 		} catch {
@@ -150,6 +157,7 @@ function killProcessTreeSync(pid: number, signal: NodeJS.Signals = "SIGKILL"): v
 	try {
 		process.kill(-pid, signal);
 	} catch {
+		if (groupOnly) return;
 		try {
 			process.kill(pid, signal);
 		} catch {
@@ -439,15 +447,19 @@ export class NodeReplRuntime {
 				this._hasExecuted = false;
 				this._syncedCatalogId = undefined;
 			}
-			if (this._activeCell?.child === child) {
-				this._activeCell.finish({
+			const active = this._activeCell;
+			if (active?.child === child && !active.settled) {
+				const interrupt = active.interrupt;
+				const baseError = interrupt ? interrupt.fallbackError : detail;
+				active.finish({
 					ok: false,
-					error: stderrTail ? `${detail}\n${stderrTail}` : detail,
-					killChild: false,
-					replResetReason: detail,
+					error: stderrTail ? `${baseError}\n${stderrTail}` : baseError,
+					killChild: true,
+					replResetReason: interrupt ? `${interrupt.exitResetReason} (${detail})` : detail,
 				});
-			} else if (wasCurrent && !this.closed) {
-				this._onUnexpectedExit?.(detail);
+			} else if (wasCurrent) {
+				if (child.pid !== undefined) killProcessTreeSync(child.pid, "SIGKILL", true);
+				if (!this.closed) this._onUnexpectedExit?.(detail);
 			}
 		};
 
@@ -485,7 +497,8 @@ export class NodeReplRuntime {
 			this._syncedCatalogId = undefined;
 		}
 		const pid = child.pid;
-		if (graceful && child.connected) {
+		const childExited = child.exitCode !== null || child.signalCode !== null;
+		if (graceful && !childExited && child.connected) {
 			try {
 				child.send({ type: "shutdown" });
 			} catch {
@@ -493,7 +506,7 @@ export class NodeReplRuntime {
 			}
 		}
 		if (pid !== undefined) {
-			if (graceful) {
+			if (graceful && !childExited) {
 				killProcessTreeSync(pid, "SIGTERM");
 				const forceTimer = setTimeout(() => {
 					if (child.exitCode === null && child.signalCode === null) killProcessTreeSync(pid, "SIGKILL");
@@ -501,7 +514,7 @@ export class NodeReplRuntime {
 				}, 150);
 				forceTimer.unref?.();
 			} else {
-				killProcessTreeSync(pid, "SIGKILL");
+				killProcessTreeSync(pid, "SIGKILL", childExited);
 				liveChildPids.delete(pid);
 			}
 		}
@@ -521,8 +534,8 @@ export class NodeReplRuntime {
 		} else if (message.type === "done") {
 			const reason = memoryLimitReason(message.rssBytes, this.maxMemoryMiB);
 			if (reason) this._resetForMemory(child, reason);
-			else if (active.interruptError !== undefined) {
-				active.finish({ ok: false, error: active.interruptError, killChild: false });
+			else if (active.interrupt !== undefined) {
+				active.finish({ ok: false, error: active.interrupt.preservedError, killChild: false });
 			} else {
 				active.finish({ ok: message.ok, error: message.error });
 			}
@@ -775,10 +788,15 @@ export class NodeReplRuntime {
 				},
 			};
 
-			const startInterrupt = (preservedError: string, fallbackError: string, fallbackResetReason: string) => {
+			const startInterrupt = (
+				preservedError: string,
+				fallbackError: string,
+				fallbackResetReason: string,
+				exitResetReason: string,
+			) => {
 				if (active.settled || interrupting) return;
 				interrupting = true;
-				active.interruptError = preservedError;
+				active.interrupt = { preservedError, fallbackError, exitResetReason };
 				if (timeoutTimer) {
 					clearTimeout(timeoutTimer);
 					timeoutTimer = undefined;
@@ -838,6 +856,7 @@ export class NodeReplRuntime {
 					`${message}; partial effects may remain, and existing REPL state was preserved.`,
 					message,
 					"execution aborted",
+					"execution aborted",
 				);
 			};
 
@@ -857,6 +876,7 @@ export class NodeReplRuntime {
 						`${baseErr}; partial effects may remain, and existing REPL state was preserved.`,
 						baseErr,
 						`timed out after ${timeoutLabel} (REPL did not respond to interrupt)`,
+						`timed out after ${timeoutLabel}`,
 					);
 				}, timeoutMs);
 				timeoutTimer.unref?.();
