@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.1] - 2026-12-25
+
+### Changed
+
+- Clarified top-level REPL binding guidance to declare all top-level variables (including imports) with `var` and helpers with `function`—never top-level `const`/`let`—and reinforced the same convention in the persistent-state guideline (#19).
+- Guided models to prefer awaiting async subprocesses over blocking `*Sync` calls for long or concurrent commands while retaining the timeout and unawaited-process caveats (#19).
+
 ## [0.4.0] - 2026-12-22
 
 ### Added

@@ -1,6 +1,6 @@
 {
   "name": "opencode-repl-mode",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "An OpenCode v2 plugin that replaces built-in stateless Code Mode with a persistent, process-isolated Bun REPL.",
   "type": "module",
   "license": "MIT",
