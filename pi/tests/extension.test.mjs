@@ -2817,6 +2817,99 @@ test("freeform description mentions custom defaultTimeout once, /reload preserve
 	const badResult = bad.session.messages.filter((m) => m.role === "toolResult")[0];
 	assert.equal(badResult.isError, true);
 	assert.match(messageText(badResult), /replMode\.maxViewChars must be a positive integer/);
+
+	// 4. Soft memory warning is delivered as a standalone custom message after the tool result, and memoryWarningRatio changes take effect across /reload without resetting the live REPL
+	const memRel = await createTestSession(t, {
+		initialActiveToolNames: ["read", "bash", "codemode"],
+		useDiskSettings: true,
+		settings: { replMode: { mode: "pure", maxMemoryMiB: 512, maxViewChars: 120, memoryWarningRatio: 0.01 } },
+		steps: [
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-mem-1",
+						name: "codemode",
+						arguments: { code: 'var keptMem = 99; console.log(process.pid + "\\n" + "z".repeat(400));' },
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "ok1" }], stopReason: "stop" },
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-mem-2",
+						name: "codemode",
+						arguments: { code: 'console.log("PID=" + process.pid + ",KEPT=" + keptMem);' },
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "ok2" }], stopReason: "stop" },
+		],
+	});
+	await memRel.session.prompt("low ratio", { expandPromptTemplates: false });
+	const mr1 = memRel.session.messages.filter((m) => m.role === "toolResult")[0];
+	assert.equal(mr1.isError, false);
+	assert.equal(mr1.details.truncated, true);
+	assert.ok(mr1.details.memoryWarning);
+	const mr1Text = messageText(mr1);
+	assert.doesNotMatch(mr1Text, /\[pi-repl-mode\]|MiB RSS/);
+	const memPid1 = Number(mr1Text.split("\n")[0].trim());
+
+	// Standalone reminder message reaches the model in the very next request right after the toolResult.
+	const ctx1Msgs = memRel.seenContexts[1].messages;
+	const trIdx = ctx1Msgs.findIndex((m) => m.role === "toolResult");
+	assert.ok(trIdx >= 0);
+	const reminderMsg = ctx1Msgs[trIdx + 1];
+	assert.equal(reminderMsg?.role, "user");
+	assert.match(messageText(reminderMsg), /^\[pi-repl-mode\] The persistent Node\.js REPL is using \d+ \/ 512 MiB RSS\.$/);
+	const customMemMsgs1 = memRel.session.messages.filter(
+		(m) => m.role === "custom" && m.customType === "pi-repl-mode-memory-warning",
+	);
+	assert.equal(customMemMsgs1.length, 1);
+	assert.equal(customMemMsgs1[0].display, true);
+
+	writeFileSync(
+		join(memRel.agentDir, "settings.json"),
+		JSON.stringify({ compaction: { enabled: false }, retry: { enabled: false }, replMode: { mode: "pure", maxMemoryMiB: 512, memoryWarningRatio: null } }),
+	);
+	await memRel.session.reload();
+	await memRel.session.prompt("disable ratio", { expandPromptTemplates: false });
+	const mr2 = memRel.session.messages.filter((m) => m.role === "toolResult")[1];
+	assert.equal(mr2.isError, false);
+	assert.equal(mr2.details.memoryWarning, undefined);
+	assert.equal(messageText(mr2), `PID=${memPid1},KEPT=99`);
+	const customMemMsgs2 = memRel.session.messages.filter(
+		(m) => m.role === "custom" && m.customType === "pi-repl-mode-memory-warning",
+	);
+	assert.equal(customMemMsgs2.length, 1, "No new memory warning after disabling via memoryWarningRatio: null");
+
+	// 5. Invalid memoryWarningRatio must not crash load and rejects cell execution cleanly
+	const badRatio = await createTestSession(t, {
+		initialActiveToolNames: ["read", "bash", "codemode"],
+		settings: { replMode: { mode: "pure", memoryWarningRatio: 1.5 } },
+		steps: [
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-bad-ratio",
+						name: "codemode",
+						arguments: { code: "console.log(1)" },
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "handled" }], stopReason: "stop" },
+		],
+	});
+	await badRatio.session.prompt("invalid ratio", { expandPromptTemplates: false });
+	const badRatioResult = badRatio.session.messages.filter((m) => m.role === "toolResult")[0];
+	assert.equal(badRatioResult.isError, true);
+	assert.match(messageText(badRatioResult), /replMode\.memoryWarningRatio must be a number in \(0, 1\], or 0\/null to disable/);
 });
 
 test("Pi 1.11 directCallError guides direct calls to codemode/deferred tools while respecting pure exclusions and deactivation", async (t) => {

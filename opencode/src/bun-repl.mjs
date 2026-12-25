@@ -12,7 +12,13 @@ import {
   formatTimeoutSeconds,
 } from "./output-format.mjs";
 import { buildReplResetNote } from "./prompt.mjs";
-import { memoryLimitReason, resolveMaxMemoryMiB, watchReplMemory } from "./repl-memory.mjs";
+import {
+  checkMemoryWarning,
+  memoryLimitReason,
+  resolveMaxMemoryMiB,
+  resolveMemoryWarningRatio,
+  watchReplMemory,
+} from "./repl-memory.mjs";
 
 export { DEFAULT_MAX_LINE_CHARS, DEFAULT_MAX_VIEW_CHARS };
 export const DEFAULT_CELL_TIMEOUT_SECONDS = 300;
@@ -191,6 +197,7 @@ export class BunReplRuntime {
     this.cellsFile = options.cellsFile ? resolve(options.cellsFile) : undefined;
     this.onUnexpectedExit = options.onUnexpectedExit;
     this.maxMemoryMiB = resolveMaxMemoryMiB(options.maxMemoryMiB);
+    this.memoryWarningRatio = resolveMemoryWarningRatio(options.memoryWarningRatio);
     this.stopMemoryWatch = undefined;
     this.ownedDirs = [];
 
@@ -419,15 +426,20 @@ export class BunReplRuntime {
     if (msg.type === "done") {
       const reason = memoryLimitReason(msg.rssBytes, this.maxMemoryMiB);
       if (reason) this._resetForMemory(child, reason);
-      else if (active.interrupt !== undefined) active.finish({ ok: false, error: active.interrupt.preservedError });
       else {
-        active.finish({
-          ok: msg.ok,
-          error: msg.error,
-          rawError: msg.rawError,
-          errorCappedLines: msg.errorCappedLines,
-          errorTruncated: msg.errorTruncated,
-        });
+        const memoryWarning = checkMemoryWarning(msg.rssBytes, this.maxMemoryMiB, active.memoryWarningRatio);
+        if (active.interrupt !== undefined) {
+          active.finish({ ok: false, error: active.interrupt.preservedError, memoryWarning });
+        } else {
+          active.finish({
+            ok: msg.ok,
+            error: msg.error,
+            rawError: msg.rawError,
+            errorCappedLines: msg.errorCappedLines,
+            errorTruncated: msg.errorTruncated,
+            memoryWarning,
+          });
+        }
       }
     }
   }
@@ -509,6 +521,10 @@ export class BunReplRuntime {
     const source = String(code ?? "");
     const maxViewChars = options.maxViewChars === undefined ? this.maxViewChars : resolveMaxViewChars(options.maxViewChars);
     const maxLineChars = options.maxLineChars === undefined ? this.maxLineChars : resolveMaxLineChars(options.maxLineChars);
+    const memoryWarningRatio =
+      options.memoryWarningRatio === undefined
+        ? this.memoryWarningRatio
+        : resolveMemoryWarningRatio(options.memoryWarningRatio);
     const timeoutSeconds =
       typeof options.timeout === "number" && Number.isFinite(options.timeout) && options.timeout > 0
         ? options.timeout
@@ -589,11 +605,12 @@ export class BunReplRuntime {
         child,
         outputs: [],
         toolBridge: options.toolBridge,
+        memoryWarningRatio,
         settled: false,
         aborted: false,
         timedOut: false,
         interrupt: undefined,
-        finish: ({ ok, error, rawError, errorCappedLines, errorTruncated, killChild, replResetReason }) => {
+        finish: ({ ok, error, rawError, errorCappedLines, errorTruncated, killChild, replResetReason, memoryWarning }) => {
           if (active.settled) return;
           active.settled = true;
           if (timer !== undefined) clearTimeout(timer);
@@ -665,6 +682,7 @@ export class BunReplRuntime {
             ...(fullOutputPath ? { fullOutputPath } : {}),
             ...(!ok && error ? { error } : {}),
             ...(replResetReason ? { replReset: true, replResetReason } : {}),
+            ...(!replResetReason && memoryWarning ? { memoryWarning } : {}),
             ...(finalizedImages.imageCount > 0 ? { imageCount: finalizedImages.imageCount } : {}),
             ...(finalizedImages.savedPaths.length > 0 ? { savedImages: finalizedImages.savedPaths } : {}),
           };

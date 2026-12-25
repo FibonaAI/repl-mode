@@ -987,3 +987,67 @@ test("opencode-repl-mode honors maxLineChars option (custom limit and 0 to disab
     if (runDisabled) rmSync(runDisabled.env.root, { recursive: true, force: true });
   }
 });
+
+test("opencode-repl-mode delivers soft memory warning as a standalone user message anchored after the tool result", { skip: !OPENCODE_BIN }, async () => {
+  let run;
+  let disabledRun;
+  try {
+    run = await runOpenCodeWithMockServer({
+      pluginOptions: { maxMemoryMiB: 512, maxViewChars: 120, memoryWarningRatio: 0.01 },
+      scriptTurns: [
+        {
+          toolCall: {
+            name: "codemode",
+            args: { code: 'var memKeep = 1; console.log("FIRST\\n" + "z".repeat(400));' },
+          },
+        },
+        {
+          toolCall: {
+            name: "codemode",
+            args: { code: 'console.log("SECOND:" + memKeep);' },
+          },
+        },
+        { text: "soft warning ok" },
+      ],
+    });
+    assert.equal(run.exitCode, 0, run.stderr);
+
+    // Step 2 request: tool output stays pure and is followed by a standalone user reminder message.
+    const input1 = run.primaryRequests[1].input;
+    const outIdx1 = input1.findIndex((m) => m.type === "function_call_output");
+    assert.ok(outIdx1 >= 0);
+    const outText1 = String(input1[outIdx1]?.output ?? "");
+    assert.match(outText1, /Output truncated:/);
+    assert.doesNotMatch(outText1, /\[opencode-repl-mode\]|MiB RSS/);
+
+    const notice1 = input1[outIdx1 + 1];
+    assert.equal(notice1?.role, "user");
+    const noticeText1 = JSON.stringify(notice1.content);
+    assert.match(noticeText1, /\[opencode-repl-mode\] The persistent Bun REPL is using \d+ \/ 512 MiB RSS\./);
+
+    // Step 3 request: first notice remains anchored at the same index (prefix-cache-safe), and second cell adds its own after output #2.
+    const input2 = run.primaryRequests[2].input;
+    assert.deepEqual(input2[outIdx1 + 1], notice1);
+    const lastOutIdx = input2.findLastIndex((m) => m.type === "function_call_output");
+    assert.ok(lastOutIdx > outIdx1 + 1);
+    assert.match(String(input2[lastOutIdx]?.output ?? ""), /SECOND:1/);
+    assert.doesNotMatch(String(input2[lastOutIdx]?.output ?? ""), /\[opencode-repl-mode\]|MiB RSS/);
+    const notice2 = input2[lastOutIdx + 1];
+    assert.equal(notice2?.role, "user");
+    assert.match(JSON.stringify(notice2.content), /\[opencode-repl-mode\] The persistent Bun REPL is using \d+ \/ 512 MiB RSS\./);
+
+    // Setting memoryWarningRatio: null suppresses standalone memory warnings.
+    disabledRun = await runOpenCodeWithMockServer({
+      pluginOptions: { maxMemoryMiB: 512, memoryWarningRatio: null },
+      scriptTurns: [
+        { toolCall: { name: "codemode", args: { code: 'console.log("QUIET");' } } },
+        { text: "quiet ok" },
+      ],
+    });
+    assert.equal(disabledRun.exitCode, 0, disabledRun.stderr);
+    assert.doesNotMatch(JSON.stringify(disabledRun.primaryRequests[1].input), /The persistent Bun REPL is using/);
+  } finally {
+    if (run) rmSync(run.env.root, { recursive: true, force: true });
+    if (disabledRun) rmSync(disabledRun.env.root, { recursive: true, force: true });
+  }
+});

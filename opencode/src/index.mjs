@@ -14,12 +14,13 @@ import {
 } from "./bun-repl.mjs";
 import {
   buildCodemodeDescription,
+  buildReplMemoryWarningNotice,
   buildReplResetNotice,
   buildReplSystemPrompt,
   CODEMODE_TOOL_NAME,
   REPL_COMPACTION_NOTICE,
 } from "./prompt.mjs";
-import { resolveMaxMemoryMiB } from "./repl-memory.mjs";
+import { resolveMaxMemoryMiB, resolveMemoryWarningRatio } from "./repl-memory.mjs";
 
 export { CODEMODE_TOOL_NAME };
 export const REPL_DATA_DIR_NAME = "opencode-repl-mode";
@@ -59,6 +60,7 @@ export function normalizeOptions(defaults = {}, runtimeOptions = {}) {
   const mode = readChoice(merged.mode, MODES, "pure", "mode");
   const toolProtocol = readChoice(merged.toolProtocol, TOOL_PROTOCOLS, "json", "toolProtocol");
   const maxMemoryMiB = resolveMaxMemoryMiB(merged.maxMemoryMiB);
+  const memoryWarningRatio = resolveMemoryWarningRatio(merged.memoryWarningRatio);
   const maxViewChars = resolveMaxViewChars(merged.maxViewChars);
   const maxLineChars = resolveMaxLineChars(merged.maxLineChars);
   const allowPackageInstall = Boolean(merged.allowPackageInstall);
@@ -95,6 +97,7 @@ export function normalizeOptions(defaults = {}, runtimeOptions = {}) {
     mode,
     toolProtocol,
     maxMemoryMiB,
+    memoryWarningRatio,
     maxViewChars,
     maxLineChars,
     allowPackageInstall,
@@ -264,7 +267,7 @@ export function createReplModePlugin(defaultOptions = {}) {
         process.env.REPL_ENV = opts.envDir;
       }
 
-      /** @type {Map<string, { runtime?: BunReplRuntime, hasExecuted: boolean, pendingResetReason?: string, injectedNotices: Array<{ beforeIndex: number, text: string }> }>} */
+      /** @type {Map<string, { runtime?: BunReplRuntime, hasExecuted: boolean, pendingResetReason?: string, pendingMemoryWarning?: { rssMiB: number, limitMiB: number }, injectedNotices: Array<{ beforeIndex: number, kind: "reset" | "memory", text: string }> }>} */
       const CATALOG_TAG_PREFIX = "opencode-repl-mode:catalog:";
       const MAX_TRACKED_CATALOGS = 64;
       let catalogSeq = 0;
@@ -295,6 +298,7 @@ export function createReplModePlugin(defaultOptions = {}) {
             runtime: undefined,
             hasExecuted: false,
             pendingResetReason: undefined,
+            pendingMemoryWarning: undefined,
             injectedNotices: [],
           };
           sessions.set(key, state);
@@ -315,10 +319,12 @@ export function createReplModePlugin(defaultOptions = {}) {
             cellsFile: opts.cellsFile,
             defaultTimeout: opts.defaultTimeout,
             maxMemoryMiB: opts.maxMemoryMiB,
+            memoryWarningRatio: opts.memoryWarningRatio,
             maxViewChars: opts.maxViewChars,
             maxLineChars: opts.maxLineChars,
             onUnexpectedExit(reason) {
               state.pendingResetReason = reason;
+              state.pendingMemoryWarning = undefined;
             },
           });
         }
@@ -413,6 +419,7 @@ export function createReplModePlugin(defaultOptions = {}) {
             if (state.pendingResetReason && !runtime.isRunning) {
               const reason = state.pendingResetReason;
               state.pendingResetReason = undefined;
+              state.pendingMemoryWarning = undefined;
               state.hasExecuted = true;
               return {
                 content: `${buildReplResetNotice(reason)} This cell was not executed; previous in-memory bindings were cleared.`,
@@ -455,11 +462,17 @@ export function createReplModePlugin(defaultOptions = {}) {
                 timeout: args?.timeout,
                 maxViewChars: opts.maxViewChars,
                 maxLineChars: opts.maxLineChars,
+                memoryWarningRatio: opts.memoryWarningRatio,
                 signal: cellController.signal,
                 toolBridge: bridge,
                 calls,
               });
               const details = result.details || {};
+              if (details.replReset) {
+                state.pendingMemoryWarning = undefined;
+              } else if (!details.busy) {
+                state.pendingMemoryWarning = details.memoryWarning;
+              }
               let finalContent = result.content;
               if (attachments.length > 0) {
                 if (Array.isArray(finalContent)) {
@@ -535,9 +548,10 @@ export function createReplModePlugin(defaultOptions = {}) {
           const isFreshProcess = !state.runtime || !state.runtime.isRunning;
 
           // If conversation compacted/shrunk below an old notice anchor, drop stale anchors.
-          state.injectedNotices = state.injectedNotices.filter((n) => n.beforeIndex < input.messages.length);
+          state.injectedNotices = state.injectedNotices.filter((n) => n.beforeIndex <= input.messages.length);
 
           if (isFreshProcess) {
+            state.pendingMemoryWarning = undefined;
             let reason = state.pendingResetReason;
             if (!reason && !state.hasExecuted && messageHasPriorReplActivity(input.messages)) {
               reason = "session resumed in a new OpenCode process";
@@ -545,16 +559,33 @@ export function createReplModePlugin(defaultOptions = {}) {
             if (reason) {
               const lastUserIdx = findLastUserMessageIndex(input.messages);
               const beforeIndex = lastUserIdx >= 0 ? lastUserIdx : input.messages.length;
-              const alreadyAtIndex = state.injectedNotices.some((n) => n.beforeIndex === beforeIndex);
+              const alreadyAtIndex = state.injectedNotices.some(
+                (n) => n.beforeIndex === beforeIndex && n.kind === "reset",
+              );
               if (!alreadyAtIndex) {
                 state.injectedNotices.push({
                   beforeIndex,
+                  kind: "reset",
                   text: buildReplResetNotice(reason),
                 });
               }
               state.pendingResetReason = undefined;
               // Prevent re-triggering on subsequent steps before the model invokes `codemode`.
               state.hasExecuted = true;
+            }
+          } else if (state.pendingMemoryWarning) {
+            const warning = state.pendingMemoryWarning;
+            state.pendingMemoryWarning = undefined;
+            const beforeIndex = input.messages.length;
+            const alreadyAtIndex = state.injectedNotices.some(
+              (n) => n.beforeIndex === beforeIndex && n.kind === "memory",
+            );
+            if (!alreadyAtIndex) {
+              state.injectedNotices.push({
+                beforeIndex,
+                kind: "memory",
+                text: buildReplMemoryWarningNotice(warning.rssMiB, warning.limitMiB),
+              });
             }
           }
 
@@ -575,6 +606,10 @@ export function createReplModePlugin(defaultOptions = {}) {
 
       await ctx.session.hook("compaction", (input) => {
         resolveCatalogFromTools(input?.tools);
+        if (input?.sessionID) {
+          const state = sessions.get(String(input.sessionID));
+          if (state) state.injectedNotices = [];
+        }
         if (Array.isArray(input?.system)) {
           input.system.push({
             type: "text",

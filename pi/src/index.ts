@@ -39,14 +39,17 @@ import { NodeReplRuntime } from "./node-repl.ts";
 import {
 	buildCodemodeDescription,
 	buildModelReference,
+	buildReplMemoryWarningNotice,
 	buildReplPromptGuidelines,
 	buildReplResetNotice,
 	CODEMODE_TOOL_NAME,
 	REPL_COMPACTION_MESSAGE_TYPE,
 	REPL_COMPACTION_NOTICE,
+	REPL_MEMORY_WARNING_MESSAGE_TYPE,
 	REPL_PROMPT_SNIPPET,
 	REPL_RESET_MESSAGE_TYPE,
 } from "./prompt.ts";
+import type { MemoryWarningInfo } from "./repl-memory.ts";
 import { replRenderers } from "./renderer.ts";
 import { processImage, type ProcessImageOptions } from "./vendor/pi-codemode/image-process.ts";
 import {
@@ -89,17 +92,20 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 		let runtimeCwd: string | undefined;
 		let idleExitNoticePending = false;
 		let pendingResetReason: string | undefined = "new Pi process started";
+		let pendingMemoryWarning: MemoryWarningInfo | undefined;
 		let resetNoticeSentForCurrentState = false;
 		let listedDirectTools: Set<string> | undefined;
 		let supportsPromptSections: boolean | undefined;
 
 		function handleUnexpectedExit(reason: string): void {
 			pendingResetReason = reason;
+			pendingMemoryWarning = undefined;
 			idleExitNoticePending = true;
 			resetNoticeSentForCurrentState = false;
 		}
 
 		function closeRuntime(resetReason?: string): void {
+			pendingMemoryWarning = undefined;
 			if (resetReason) {
 				pendingResetReason = resetReason;
 				resetNoticeSentForCurrentState = false;
@@ -128,6 +134,7 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 				outputDir: config.resolveOutputDir(ctx),
 				defaultTimeout: config.getEffectiveDefaultTimeout(),
 				maxMemoryMiB: config.getEffectiveMaxMemoryMiB(),
+				memoryWarningRatio: config.getEffectiveMemoryWarningRatio(),
 				maxViewChars: config.getEffectiveMaxViewChars(),
 				maxLineChars: config.getEffectiveMaxLineChars(),
 				onUnexpectedExit: handleUnexpectedExit,
@@ -251,6 +258,7 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 				const timeoutMs = Math.max(1, Math.round((rawTimeout ?? config.getEffectiveDefaultTimeout()) * 1000));
 				const maxViewChars = config.getEffectiveMaxViewChars();
 				const maxLineChars = config.getEffectiveMaxLineChars();
+				const memoryWarningRatio = config.getEffectiveMemoryWarningRatio();
 
 				const currentRuntime = ensureRuntime(ctx);
 				const calls: ReplNestedCallRecord[] = [];
@@ -295,6 +303,7 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 					timeoutMs,
 					maxViewChars,
 					maxLineChars,
+					memoryWarningRatio,
 					signal,
 					toolBridge,
 					calls,
@@ -307,13 +316,16 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 
 				if (result.details?.replReset) {
 					pendingResetReason = undefined;
+					pendingMemoryWarning = undefined;
 					resetNoticeSentForCurrentState = true;
 				} else if (!result.details?.busy && currentRuntime.hasExecuted) {
 					pendingResetReason = undefined;
 					resetNoticeSentForCurrentState = false;
+					pendingMemoryWarning = result.details?.memoryWarning;
 				} else if (!result.details?.busy) {
 					pendingResetReason = undefined;
 					resetNoticeSentForCurrentState = true;
+					pendingMemoryWarning = undefined;
 				}
 
 				return result;
@@ -321,8 +333,25 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 			...replRenderers,
 		});
 
+		pi.on("turn_end", () => {
+			if (!pendingMemoryWarning) return;
+			const warning = pendingMemoryWarning;
+			pendingMemoryWarning = undefined;
+			if (!runtime || runtime.closed || !runtime.hasExecuted) return;
+			pi.sendMessage(
+				{
+					customType: REPL_MEMORY_WARNING_MESSAGE_TYPE,
+					content: buildReplMemoryWarningNotice(warning.rssMiB, warning.limitMiB),
+					display: true,
+					details: warning,
+				},
+				{ triggerTurn: false },
+			);
+		});
+
 		pi.on("session_start", (event, ctx) => {
 			syncTimeoutSchemaDescription();
+			pendingMemoryWarning = undefined;
 			const envDir = config.resolveActiveEnvDir();
 			const sessionId = resolveSessionId(ctx);
 			const targetCwd = resolve(ctx.cwd || process.cwd());
@@ -377,6 +406,7 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 		});
 
 		pi.on("before_agent_start", (event, ctx) => {
+			pendingMemoryWarning = undefined;
 			const active = new Set(pi.getActiveTools());
 			const sections = (event as { systemPromptOptions?: { sections?: Record<string, string> } } | undefined)
 				?.systemPromptOptions?.sections;
@@ -443,6 +473,7 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 
 		pi.on("session_tree", (event, ctx) => {
 			if (event.newLeafId === event.oldLeafId) return;
+			pendingMemoryWarning = undefined;
 
 			if (runtime && !runtime.closed && runtime.hasExecuted) {
 				if (treeSwitchChangesReplState(ctx, event.oldLeafId, event.newLeafId, event.summaryEntry?.id)) {
@@ -457,6 +488,7 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 		});
 
 		pi.on("session_shutdown", (event, ctx) => {
+			pendingMemoryWarning = undefined;
 			const sessionId = resolveSessionId(ctx);
 			takeReloadHandoff(sessionId)?.runtime.close();
 

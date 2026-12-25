@@ -71,6 +71,7 @@ Inside `codemode`, Pi built-in, MCP, and extension tools are called via `tools.<
 | `maxViewChars` | `50000` | Max inline output characters; longer output is truncated and saved to a file. |
 | `maxLineChars` | `4000` | Max inline characters per single line before capping (`0` disables; raw output is saved on spill). |
 | `maxMemoryMiB` | `512` | REPL memory limit in MiB. Exceeding it resets the REPL. |
+| `memoryWarningRatio` | `0.8` | Soft RSS warning threshold as a fraction of `maxMemoryMiB` in `(0, 1]`. Set `0` or `null` to disable. |
 | `allowPackageInstall` | `false` | Allow package installs in `$REPL_ENV`. |
 | `envDir` | `<agentDir>/pi-repl-mode/env` | Directory for REPL packages. |
 | `outputDir` | `<agentDir>/pi-repl-mode/outputs/<sessionId>` | Directory for saved output and images. |

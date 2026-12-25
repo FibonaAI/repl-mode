@@ -1,5 +1,12 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { memoryLimitReason, resolveMaxMemoryMiB, watchReplMemory } from "./repl-memory.ts";
+import {
+	checkMemoryWarning,
+	memoryLimitReason,
+	resolveMaxMemoryMiB,
+	resolveMemoryWarningRatio,
+	watchReplMemory,
+	type MemoryWarningInfo,
+} from "./repl-memory.ts";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -48,6 +55,7 @@ export interface NodeReplToolDetails {
 	busy?: boolean;
 	replReset?: boolean;
 	replResetReason?: string;
+	memoryWarning?: MemoryWarningInfo;
 	imageCount?: number;
 	savedImages?: string[];
 }
@@ -66,6 +74,7 @@ export interface NodeReplRuntimeOptions {
 	envDir?: string | null;
 	defaultTimeout?: number | null;
 	maxMemoryMiB?: number;
+	memoryWarningRatio?: number | null;
 	maxViewChars?: number;
 	/** Maximum characters per individual line in the inline view before capping (default 4000; 0 disables). */
 	maxLineChars?: number;
@@ -81,6 +90,7 @@ export interface NodeReplExecuteOptions {
 	timeoutMs?: number | null;
 	maxViewChars?: number;
 	maxLineChars?: number;
+	memoryWarningRatio?: number | null;
 	toolBridge?: ReplToolBridge;
 	calls?: ReplNestedCallRecord[];
 	imageOptions?: Omit<FinalizeImageOptions, "outputDir">;
@@ -97,6 +107,7 @@ interface ActiveCell {
 	child: ChildProcess;
 	outputs: CapturedOutputItem[];
 	toolBridge?: ReplToolBridge;
+	memoryWarningRatio: number | null;
 	settled: boolean;
 	aborted: boolean;
 	timedOut: boolean;
@@ -109,6 +120,7 @@ interface ActiveCell {
 		errorTruncated?: boolean;
 		killChild?: boolean;
 		replResetReason?: string;
+		memoryWarning?: MemoryWarningInfo;
 	}) => void;
 }
 
@@ -126,7 +138,7 @@ type ChildMessage =
 	| {
 			type: "done";
 			cellId: number;
-			rssBytes: number;
+			rssBytes?: number;
 			ok: boolean;
 			error?: string;
 			rawError?: string;
@@ -338,6 +350,7 @@ export class NodeReplRuntime {
 	readonly maxViewChars: number;
 	readonly maxLineChars: number;
 	readonly maxMemoryMiB: number;
+	readonly memoryWarningRatio: number | null;
 	private _stopMemoryWatch?: () => void;
 	closed = false;
 
@@ -353,6 +366,7 @@ export class NodeReplRuntime {
 
 	constructor(options: NodeReplRuntimeOptions = {}) {
 		this.maxMemoryMiB = resolveMaxMemoryMiB(options.maxMemoryMiB);
+		this.memoryWarningRatio = resolveMemoryWarningRatio(options.memoryWarningRatio);
 		this.cwd = resolve(options.cwd ?? process.cwd());
 		this._ownsOutputDir = !options.outputDir;
 		this.outputDir = options.outputDir ? resolve(options.outputDir) : mkdtempSync(join(tmpdir(), "pi-repl-out-"));
@@ -535,16 +549,20 @@ export class NodeReplRuntime {
 		} else if (message.type === "done") {
 			const reason = memoryLimitReason(message.rssBytes, this.maxMemoryMiB);
 			if (reason) this._resetForMemory(child, reason);
-			else if (active.interrupt !== undefined) {
-				active.finish({ ok: false, error: active.interrupt.preservedError, killChild: false });
-			} else {
-				active.finish({
-					ok: message.ok,
-					error: message.error,
-					rawError: message.rawError,
-					errorCappedLines: message.errorCappedLines,
-					errorTruncated: message.errorTruncated,
-				});
+			else {
+				const memoryWarning = checkMemoryWarning(message.rssBytes, this.maxMemoryMiB, active.memoryWarningRatio);
+				if (active.interrupt !== undefined) {
+					active.finish({ ok: false, error: active.interrupt.preservedError, killChild: false, memoryWarning });
+				} else {
+					active.finish({
+						ok: message.ok,
+						error: message.error,
+						rawError: message.rawError,
+						errorCappedLines: message.errorCappedLines,
+						errorTruncated: message.errorTruncated,
+						memoryWarning,
+					});
+				}
 			}
 		} else if (message.type === "host_call") {
 			void this._dispatchHostCall(active, message);
@@ -639,6 +657,10 @@ export class NodeReplRuntime {
 		const timeoutMs = resolveTimeoutMs(options.timeoutMs, this.defaultTimeout);
 		const maxViewChars = options.maxViewChars === undefined ? this.maxViewChars : resolveMaxViewChars(options.maxViewChars);
 		const maxLineChars = options.maxLineChars === undefined ? this.maxLineChars : resolveMaxLineChars(options.maxLineChars);
+		const memoryWarningRatio =
+			options.memoryWarningRatio === undefined
+				? this.memoryWarningRatio
+				: resolveMemoryWarningRatio(options.memoryWarningRatio);
 		const { signal, toolBridge, imageOptions } = options;
 		const calls = options.calls ?? toolBridge?.getCalls() ?? [];
 
@@ -689,10 +711,11 @@ export class NodeReplRuntime {
 				child,
 				outputs: [],
 				toolBridge,
+				memoryWarningRatio,
 				settled: false,
 				aborted: false,
 				timedOut: false,
-				finish: ({ ok, error, rawError, errorCappedLines, errorTruncated, killChild, replResetReason }) => {
+				finish: ({ ok, error, rawError, errorCappedLines, errorTruncated, killChild, replResetReason, memoryWarning }) => {
 					if (active.settled) return;
 					active.settled = true;
 					clearTimers();
@@ -782,6 +805,7 @@ export class NodeReplRuntime {
 								timedOut: active.timedOut,
 								truncated,
 								...(replResetReason ? { replReset: true, replResetReason } : {}),
+								...(!replResetReason && memoryWarning ? { memoryWarning } : {}),
 								...(finalizedImages.imageCount > 0 ? { imageCount: finalizedImages.imageCount } : {}),
 								...(finalizedImages.savedImages.length > 0 ? { savedImages: finalizedImages.savedImages } : {}),
 							};
