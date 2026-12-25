@@ -29,6 +29,10 @@ const INTERRUPT_IPC_GRACE_MS = 150;
 const INTERRUPT_SIGINT_GRACE_MS = 1000;
 const CHILD_SCRIPT_PATH = fileURLToPath(new URL("./node-repl-child.mjs", import.meta.url));
 
+function missingChildScriptMessage(scriptPath: string): string {
+	return `Cannot start the Node.js REPL because the extension's REPL script is no longer present at ${scriptPath} (the package was likely upgraded, moved, or uninstalled while this Pi session was running). Do not retry \`codemode\`; reload extensions with \`/reload\` or restart Pi to restore it.`;
+}
+
 type CapturedOutputItem =
 	| { type: "line"; text: string }
 	| { type: "stream"; text: string }
@@ -66,6 +70,8 @@ export interface NodeReplRuntimeOptions {
 	maxViewChars?: number;
 	/** Called when the REPL child process exits unexpectedly while idle between cells. */
 	onUnexpectedExit?: (reason: string) => void;
+	/** Optional override for the child REPL entrypoint script path (defaults to the bundled `node-repl-child.mjs`). */
+	childScriptPath?: string;
 }
 
 export interface NodeReplExecuteOptions {
@@ -328,6 +334,7 @@ export class NodeReplRuntime {
 	closed = false;
 
 	private readonly _ownsOutputDir: boolean;
+	private readonly _childScriptPath: string;
 	private _onUnexpectedExit?: (reason: string) => void;
 	private _child: ChildProcess | undefined;
 	private _childStderrTail = "";
@@ -353,6 +360,7 @@ export class NodeReplRuntime {
 		this.defaultTimeout =
 			options.defaultTimeout === undefined ? DEFAULT_CELL_TIMEOUT_SECONDS : options.defaultTimeout;
 		this.maxViewChars = resolveMaxViewChars(options.maxViewChars);
+		this._childScriptPath = options.childScriptPath ? resolve(options.childScriptPath) : CHILD_SCRIPT_PATH;
 		this._onUnexpectedExit = options.onUnexpectedExit;
 		registerExitCleanup();
 	}
@@ -374,12 +382,14 @@ export class NodeReplRuntime {
 		this._onUnexpectedExit = handler;
 	}
 
+	private _hasLiveChild(): boolean {
+		return Boolean(this._child && this._child.exitCode === null && this._child.signalCode === null && this._child.connected);
+	}
+
 	private _ensureChild(): ChildProcess {
 		if (this.closed) throw new Error("Node REPL runtime is closed");
-		if (this._child && this._child.exitCode === null && this._child.signalCode === null && this._child.connected) {
-			return this._child;
-		}
-		const childArgs = this.envDir ? [CHILD_SCRIPT_PATH, this.envDir] : [CHILD_SCRIPT_PATH];
+		if (this._hasLiveChild()) return this._child!;
+		const childArgs = this.envDir ? [this._childScriptPath, this.envDir] : [this._childScriptPath];
 		const childEnv: NodeJS.ProcessEnv = { ...process.env };
 		if (this.envDir) {
 			childEnv.REPL_ENV = this.envDir;
@@ -610,6 +620,15 @@ export class NodeReplRuntime {
 		const maxViewChars = options.maxViewChars === undefined ? this.maxViewChars : resolveMaxViewChars(options.maxViewChars);
 		const { signal, toolBridge, imageOptions } = options;
 		const calls = options.calls ?? toolBridge?.getCalls() ?? [];
+
+		if (!this._hasLiveChild() && !existsSync(this._childScriptPath)) {
+			const errText = missingChildScriptMessage(this._childScriptPath);
+			return Promise.resolve({
+				content: [{ type: "text", text: errText }],
+				details: { id, calls: [], error: errText, aborted: false, timedOut: false, truncated: false },
+				isError: true,
+			});
+		}
 
 		let child: ChildProcess;
 		try {

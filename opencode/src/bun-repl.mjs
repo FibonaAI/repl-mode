@@ -198,6 +198,7 @@ export class BunReplRuntime {
   constructor(options = {}) {
     this.cwd = resolve(options.cwd ?? process.cwd());
     this.bunBin = options.bunBin || process.env.OPENCODE_REPL_BUN_BIN || process.execPath;
+    this.childScriptPath = options.childScriptPath ? resolve(options.childScriptPath) : CHILD_SCRIPT_PATH;
     this.defaultTimeout = options.defaultTimeout === undefined ? DEFAULT_CELL_TIMEOUT_SECONDS : options.defaultTimeout;
     this.maxViewChars = resolveMaxViewChars(options.maxViewChars);
     this.cellsFile = options.cellsFile ? resolve(options.cellsFile) : undefined;
@@ -269,6 +270,11 @@ export class BunReplRuntime {
     if (this.child && this.readyPromise && this.child.exitCode === null && this.child.signalCode === null && this.child.connected) {
       return { child: this.child, ready: this.readyPromise };
     }
+    if (!existsSync(this.childScriptPath)) {
+      throw new Error(
+        `Cannot start the Bun REPL because the plugin's REPL script is no longer present at ${this.childScriptPath} (the package was likely upgraded, moved, or uninstalled while this OpenCode session was running). Do not retry \`codemode\`; restart OpenCode to restore it.`,
+      );
+    }
     registerExitCleanup();
     this.stderrTail = "";
     this.syncedCatalog = undefined;
@@ -286,7 +292,7 @@ export class BunReplRuntime {
       delete childEnv.REPL_ENV;
     }
 
-    const args = ["--no-install", CHILD_SCRIPT_PATH];
+    const args = ["--no-install", this.childScriptPath];
     if (this.envDir) args.push(this.envDir);
 
     const child = spawn(this.bunBin, args, {
