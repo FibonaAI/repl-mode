@@ -4,6 +4,7 @@ import { DEFAULT_MAX_MEMORY_MIB } from "./repl-memory.ts";
 export const CODEMODE_TOOL_NAME = "codemode";
 export const REPL_RESET_MESSAGE_TYPE = "pi-repl-mode-reset";
 export const REPL_COMPACTION_MESSAGE_TYPE = "pi-repl-mode-compaction";
+export const REPL_MEMORY_WARNING_MESSAGE_TYPE = "pi-repl-mode-memory-warning";
 
 export type ReplMode = "on" | "only" | "pure";
 
@@ -86,6 +87,10 @@ export function buildCodemodeDescription(
  */
 export function buildReplResetNotice(reason: string): string {
 	return `[pi-repl-mode] The persistent Node.js REPL is fresh (${reason}).`;
+}
+
+export function buildReplMemoryWarningNotice(rssMiB: number, limitMiB: number): string {
+	return `[pi-repl-mode] The persistent Node.js REPL is using ${rssMiB} / ${limitMiB} MiB RSS.`;
 }
 
 export const REPL_COMPACTION_NOTICE =

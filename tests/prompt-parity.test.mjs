@@ -45,7 +45,8 @@ test("codemode descriptions keep the same structure with and without callable to
 	}
 });
 
-test("reset and compaction notices match", () => {
+test("reset, memory warning, and compaction notices match", () => {
 	assert.equal(asPi(opencode.buildReplResetNotice("x")), pi.buildReplResetNotice("x"));
+	assert.equal(asPi(opencode.buildReplMemoryWarningNotice(410, 512)), pi.buildReplMemoryWarningNotice(410, 512));
 	assert.equal(asPi(opencode.REPL_COMPACTION_NOTICE), pi.REPL_COMPACTION_NOTICE);
 });

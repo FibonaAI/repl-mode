@@ -60,5 +60,9 @@ export function buildReplResetNotice(reason) {
   return `[opencode-repl-mode] The persistent Bun REPL is fresh (${reason}).`;
 }
 
+export function buildReplMemoryWarningNotice(rssMiB, limitMiB) {
+  return `[opencode-repl-mode] The persistent Bun REPL is using ${rssMiB} / ${limitMiB} MiB RSS.`;
+}
+
 export const REPL_COMPACTION_NOTICE =
   "[opencode-repl-mode] The persistent Bun REPL stayed alive across compaction; existing in-memory variables, functions, and imports remain available.";

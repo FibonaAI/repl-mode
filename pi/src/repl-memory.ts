@@ -4,6 +4,7 @@ import { promisify } from "node:util";
 
 const exec = promisify(execFile);
 export const DEFAULT_MAX_MEMORY_MIB = 512;
+export const DEFAULT_MEMORY_WARNING_RATIO = 0.8;
 const MIB = 1024 * 1024;
 
 export function resolveMaxMemoryMiB(value: unknown): number {
@@ -14,10 +15,38 @@ export function resolveMaxMemoryMiB(value: unknown): number {
 	return value;
 }
 
-export function memoryLimitReason(rssBytes: number, limitMiB: number): string | undefined {
-	return rssBytes > limitMiB * MIB
+export function resolveMemoryWarningRatio(value: unknown): number | null {
+	if (value === undefined) return DEFAULT_MEMORY_WARNING_RATIO;
+	if (value === null || value === 0) return null;
+	if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 1) {
+		throw new TypeError("replMode.memoryWarningRatio must be a number in (0, 1], or 0/null to disable");
+	}
+	return value;
+}
+
+export function memoryLimitReason(rssBytes: number | undefined, limitMiB: number): string | undefined {
+	return typeof rssBytes === "number" && rssBytes > limitMiB * MIB
 		? `REPL memory limit exceeded (${Math.ceil(rssBytes / MIB)} MiB RSS, limit ${limitMiB} MiB)`
 		: undefined;
+}
+
+export interface MemoryWarningInfo {
+	rssMiB: number;
+	limitMiB: number;
+}
+
+/** Return RSS and limit in MiB when post-cell RSS reaches the soft threshold without exceeding the hard limit. */
+export function checkMemoryWarning(
+	rssBytes: number | undefined,
+	limitMiB: number,
+	warningRatio: number | null = DEFAULT_MEMORY_WARNING_RATIO,
+): MemoryWarningInfo | undefined {
+	if (warningRatio === null || warningRatio <= 0 || typeof rssBytes !== "number" || !Number.isFinite(rssBytes)) {
+		return undefined;
+	}
+	const limitBytes = limitMiB * MIB;
+	if (rssBytes > limitBytes || rssBytes < limitBytes * warningRatio) return undefined;
+	return { rssMiB: Math.ceil(rssBytes / MIB), limitMiB };
 }
 
 /** Read resident bytes from outside the REPL, even while its JS thread is blocked. */

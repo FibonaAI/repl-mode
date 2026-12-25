@@ -15,7 +15,11 @@ import {
 	resolveMaxViewChars,
 } from "./node-repl.ts";
 import type { ReplMode } from "./prompt.ts";
-import { DEFAULT_MAX_MEMORY_MIB, resolveMaxMemoryMiB } from "./repl-memory.ts";
+import {
+	DEFAULT_MAX_MEMORY_MIB,
+	resolveMaxMemoryMiB,
+	resolveMemoryWarningRatio,
+} from "./repl-memory.ts";
 
 export const REPL_DATA_DIR_NAME = "pi-repl-mode";
 export const REPL_TOOL_PROTOCOL_FLAG = "repl-tool-protocol";
@@ -42,6 +46,8 @@ export interface ReplModeExtensionOptions {
 	defaultTimeout?: number;
 	/** Resident memory budget for the Node.js REPL child process (MiB). */
 	maxMemoryMiB?: number;
+	/** Soft memory warning threshold as a fraction of `maxMemoryMiB` in `(0, 1]`, or `0`/`null` to disable (default `0.8`). */
+	memoryWarningRatio?: number | null;
 	/** Maximum characters of cell output returned inline before truncating and saving full output to a file (default 50000). */
 	maxViewChars?: number;
 	/** Maximum characters per individual line in the inline view before capping (default 4000; 0 disables). */
@@ -64,6 +70,7 @@ export interface ReplModeSettings {
 	inlineBudget?: unknown;
 	defaultTimeout?: unknown;
 	maxMemoryMiB?: unknown;
+	memoryWarningRatio?: unknown;
 	maxViewChars?: unknown;
 	maxLineChars?: unknown;
 	allowPackageInstall?: unknown;
@@ -217,6 +224,14 @@ export function createReplConfig(pi: ExtensionAPI, options: ReplModeExtensionOpt
 		}
 	}
 
+	function getEffectiveMemoryWarningRatio(): number | null {
+		const raw =
+			options.memoryWarningRatio !== undefined
+				? options.memoryWarningRatio
+				: getReplModeSettings()?.memoryWarningRatio;
+		return resolveMemoryWarningRatio(raw);
+	}
+
 	function getEffectiveMaxViewChars(): number {
 		return resolveMaxViewChars(options.maxViewChars ?? getReplModeSettings()?.maxViewChars);
 	}
@@ -286,6 +301,7 @@ export function createReplConfig(pi: ExtensionAPI, options: ReplModeExtensionOpt
 		getEffectiveInlineBudget,
 		getEffectiveMaxMemoryMiB,
 		getSafeMaxMemoryMiB,
+		getEffectiveMemoryWarningRatio,
 		getEffectiveMaxViewChars,
 		getSafeMaxViewChars,
 		getEffectiveMaxLineChars,

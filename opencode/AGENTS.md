@@ -32,7 +32,7 @@ Package-specific guidance for `opencode/`. See root `AGENTS.md` for the shared c
 
 ## Invariants & gotchas
 
-1. Options come only from the plugin entry's `options`; invalid `mode`, `toolProtocol`, `maxMemoryMiB`, `maxViewChars`, or `maxLineChars` throw instead of falling back silently.
+1. Options come only from the plugin entry's `options`; invalid `mode`, `toolProtocol`, `maxMemoryMiB`, `memoryWarningRatio`, `maxViewChars`, or `maxLineChars` throw instead of falling back silently.
 2. `toolProtocol: "freeform"` only registers `freeform: { type: "text", field: "code" }`; OpenCode uses it only when the model's `capabilities.freeform` allows it. Do not rewrite model capabilities.
 3. Tools flagged `options.codemode` are OpenCode's execute-only tools and never stay at top level. `keepTopLevelTools` applies to `only` and `pure`.
 4. Bun ignores `breakEvalOnSigint` / `vm` `breakOnSigint` (SIGINT kills the process), so interrupts send IPC `cancel` and fall back to `SIGKILL` after a grace period; a blocked synchronous cell therefore resets the REPL.
