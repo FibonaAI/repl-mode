@@ -311,11 +311,19 @@ const replServer = repl.start({
 });
 
 // Keep the child alive on SIGINT so breakEvalOnSigint interrupts synchronous JS loops
-// without killing the REPL process. Guard removeAllListeners("SIGINT") and deduplicate
-// keepAliveSigint because node:repl saves/removes/re-adds SIGINT listeners on every eval.
+// without killing the REPL process:
+// 1. During eval, node:repl calls startSigintWatchdog() before vm.Script.runInContext(),
+//    and vm's sigintHandlersWrap calls process.removeAllListeners("SIGINT"). Keeping
+//    keepAliveSigint attached prevents uv_signal_stop() from clobbering the watchdog
+//    handler while synchronous JS is running.
+// 2. When synchronous eval ends, node:repl's stopSigintWatchdog() resets the OS SIGINT
+//    handler to SIG_DFL while libuv still considers its watcher active (listenerCount > 0).
+//    rearmSigint() drops the count to 0 and re-adds listeners (0 -> 1) so libuv re-arms
+//    uv_signal before any async continuation, spawnSync, or idle SIGINT arrives.
 const keepAliveSigint = () => {};
 const originalRemoveAllListeners = process.removeAllListeners.bind(process);
 const originalOn = process.on.bind(process);
+const originalOnce = process.once.bind(process);
 const originalAddListener = process.addListener.bind(process);
 process.removeAllListeners = function guardedRemoveAllListeners(eventName) {
 	if (eventName === "SIGINT") {
@@ -337,6 +345,23 @@ process.addListener = function guardedAddListener(eventName, listener) {
 	}
 	return originalAddListener(eventName, listener);
 };
+function rearmSigint() {
+	const existing = process.rawListeners("SIGINT");
+	originalRemoveAllListeners("SIGINT");
+	let hasKeepAlive = false;
+	for (const listener of existing) {
+		if (listener === keepAliveSigint) {
+			if (hasKeepAlive) continue;
+			hasKeepAlive = true;
+			originalOn("SIGINT", keepAliveSigint);
+		} else if (typeof listener.listener === "function") {
+			originalOnce("SIGINT", listener.listener);
+		} else {
+			originalOn("SIGINT", listener);
+		}
+	}
+	if (!hasKeepAlive) originalOn("SIGINT", keepAliveSigint);
+}
 originalOn("SIGINT", keepAliveSigint);
 
 // Replace node:repl's non-writable WebCrypto accessor with a plain writable property
@@ -691,6 +716,7 @@ function handleExecute({ cellId, code, hasBridge, catalog, pendingNamespaces }) 
 			if (span.settled) return;
 			span.settled = true;
 			if (activeSpan === span) activeSpan = undefined;
+			rearmSigint();
 			flushPendingText(span);
 			for (const pending of span.pendingHostCalls.values()) {
 				pending.reject(new Error("Node REPL cell finished before tool call completed"));
@@ -719,6 +745,8 @@ function handleExecute({ cellId, code, hasBridge, catalog, pendingNamespaces }) 
 			});
 		} catch (err) {
 			span.finish(replError(err, code, cellFilename));
+		} finally {
+			rearmSigint();
 		}
 	});
 }

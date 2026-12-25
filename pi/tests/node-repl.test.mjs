@@ -507,6 +507,9 @@ spawnSync(process.execPath, ["-e", "setTimeout(() => {}, 10000)"]);`,
 		assert.equal(blockedRes.isError, true);
 		assert.equal(blockedRes.details.timedOut, true);
 		assert.equal(blockedRes.details.replReset, true);
+		assert.match(blockedRes.details.error, /timed out after/);
+		assert.doesNotMatch(blockedRes.details.error, /exited with signal SIGINT/);
+		assert.match(blockedRes.details.replResetReason, /timed out after/);
 		assert.match(resultText(blockedRes), /REPL state reset/);
 
 		const afterKill = await runtime.execute("console.log(typeof keepMe)");
@@ -803,4 +806,137 @@ test("Node REPL fails fast without spawning when child script is missing on disk
 	assert.match(text, /Do not retry `codemode`/);
 	assert.match(text, /\/reload/);
 	assert.doesNotMatch(text, /REPL child process exited|Cannot find module|\[REPL state reset:|at NodeReplRuntime/);
+});
+
+test("Node REPL re-arms SIGINT after eval so idle, async, and post-await spawnSync cells do not die with SIGINT", { skip: process.platform === "win32" }, async (t) => {
+	const unexpectedExits = [];
+	const { runtime, cwd } = createRuntime(t, {
+		onUnexpectedExit: (reason) => unexpectedExits.push(reason),
+	});
+
+	// First eval runs startSigintWatchdog/stopSigintWatchdog; libuv must be re-armed afterwards.
+	await runtime.execute("var sigintState = 41;");
+	const pid = runtime.childPid;
+	assert.ok(pid);
+
+	// 1. SIGINT while idle after an earlier eval must keep the child alive.
+	process.kill(pid, "SIGINT");
+	await new Promise((r) => setTimeout(r, 120));
+	assert.equal(runtime.childPid, pid);
+	assert.deepEqual(unexpectedExits, []);
+
+	// 2. SIGINT while awaiting an async promise must keep the child alive and preserve state.
+	const asyncPromise = runtime.execute("await new Promise((r) => setTimeout(r, 200)); console.log(sigintState + 1);");
+	await new Promise((r) => setTimeout(r, 50));
+	process.kill(pid, "SIGINT");
+	const asyncRes = await within(asyncPromise, 2000, "Async cell hung after SIGINT");
+	assert.equal(asyncRes.isError, undefined);
+	assert.equal(resultText(asyncRes), "42");
+	assert.equal(runtime.childPid, pid);
+
+	// 3. Synchronous loop interruption via SIGINT still works, and idle SIGINT afterwards still keeps child alive.
+	const spinRes = await within(runtime.execute("while (true) {}", { timeoutMs: 120 }), 3000, "Sync loop not interrupted");
+	assert.equal(spinRes.isError, true);
+	assert.equal(spinRes.details.timedOut, true);
+	assert.equal(spinRes.details.replReset, undefined);
+	assert.equal(runtime.childPid, pid);
+
+	process.kill(pid, "SIGINT");
+	await new Promise((r) => setTimeout(r, 120));
+	assert.equal(runtime.childPid, pid);
+	assert.deepEqual(unexpectedExits, []);
+
+	// 4. Timeout during await + spawnSync does not spuriously die with SIGINT and cleans up its grandchild.
+	const grandchildPidFile = join(cwd, "spawn-sync-grandchild.pid");
+	const blockedRes = await within(
+		runtime.execute(
+			`const { spawnSync } = await import("node:child_process");
+spawnSync(process.execPath, ["-e", "require('node:fs').writeFileSync(" + JSON.stringify(${JSON.stringify(grandchildPidFile)}) + ", String(process.pid)); setTimeout(() => {}, 10000)"]);`,
+			{ timeoutMs: 250 },
+		),
+		4000,
+		"await + spawnSync timeout did not settle",
+	);
+	assert.equal(blockedRes.isError, true);
+	assert.equal(blockedRes.details.timedOut, true);
+	assert.equal(blockedRes.details.replReset, true);
+	assert.match(blockedRes.details.error, /Node REPL execution timed out after/);
+	assert.doesNotMatch(blockedRes.details.error, /exited with signal SIGINT/);
+	assert.match(blockedRes.details.replResetReason, /timed out after/);
+	assert.equal(existsSync(grandchildPidFile), true, "spawnSync grandchild should have started before timeout");
+	const grandchildPid = Number(readFileSync(grandchildPidFile, "utf8").trim());
+	await new Promise((r) => setTimeout(r, 150));
+	assert.equal(isPidAlive(grandchildPid), false, `Grandchild PID ${grandchildPid} should be terminated on timeout reset`);
+});
+
+test("Node REPL preserves timeout/abort reason and cleans up detached process group when child exits during interrupt", { skip: process.platform === "win32" }, async (t) => {
+	const { runtime, cwd } = createRuntime(t);
+
+	async function waitForPidFile(filePath) {
+		const deadline = Date.now() + 2000;
+		while (Date.now() < deadline) {
+			if (existsSync(filePath)) {
+				const parsed = Number(readFileSync(filePath, "utf8").trim());
+				if (Number.isInteger(parsed) && parsed > 0) return parsed;
+			}
+			await new Promise((r) => setTimeout(r, 20));
+		}
+		throw new Error(`Timed out waiting for PID file: ${filePath}`);
+	}
+
+	// 1. Timeout interrupt: child exits via SIGTERM during interrupt grace window -> timeout reason kept & grandchild killed.
+	const timeoutGcFile = join(cwd, "timeout-gc.pid");
+	const timeoutExec = runtime.execute(
+		`const { spawn, spawnSync } = require("node:child_process");
+const gc = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+require("node:fs").writeFileSync(${JSON.stringify(timeoutGcFile)}, String(gc.pid));
+spawnSync(process.execPath, ["-e", "setTimeout(() => {}, 10000)"]);`,
+		{ timeoutMs: 120 },
+	);
+	const timeoutGcPid = await waitForPidFile(timeoutGcFile);
+	const timeoutChildPid = runtime.childPid;
+	assert.ok(timeoutChildPid);
+	assert.equal(isPidAlive(timeoutGcPid), true);
+	// Wait until timeoutMs (120ms) has fired and interrupt is in progress, well before escalation (120 + 150 + 1000ms).
+	await new Promise((r) => setTimeout(r, 200));
+	// Kill ONLY the child PID (not the process group) to simulate child death during interrupt.
+	process.kill(timeoutChildPid, "SIGTERM");
+
+	const timeoutRes = await within(timeoutExec, 3000, "Timeout interrupt exit did not settle");
+	assert.equal(timeoutRes.isError, true);
+	assert.equal(timeoutRes.details.timedOut, true);
+	assert.equal(timeoutRes.details.replReset, true);
+	assert.match(timeoutRes.details.error, /Node REPL execution timed out after/);
+	assert.doesNotMatch(timeoutRes.details.error, /exited with signal SIGTERM/);
+	assert.match(timeoutRes.details.replResetReason, /timed out after.*exited with signal SIGTERM/);
+	await new Promise((r) => setTimeout(r, 150));
+	assert.equal(isPidAlive(timeoutGcPid), false, `Grandchild PID ${timeoutGcPid} should be terminated when child dies during timeout interrupt`);
+
+	// 2. Abort interrupt: child exits via SIGTERM during interrupt grace window -> abort reason kept & grandchild killed.
+	const abortGcFile = join(cwd, "abort-gc.pid");
+	const ac = new AbortController();
+	const abortExec = runtime.execute(
+		`const { spawn, spawnSync } = require("node:child_process");
+const gc = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+require("node:fs").writeFileSync(${JSON.stringify(abortGcFile)}, String(gc.pid));
+spawnSync(process.execPath, ["-e", "setTimeout(() => {}, 10000)"]);`,
+		{ signal: ac.signal },
+	);
+	const abortGcPid = await waitForPidFile(abortGcFile);
+	const abortChildPid = runtime.childPid;
+	assert.ok(abortChildPid);
+	assert.equal(isPidAlive(abortGcPid), true);
+	ac.abort(new Error("cancelled by user"));
+	await new Promise((r) => setTimeout(r, 60));
+	process.kill(abortChildPid, "SIGTERM");
+
+	const abortRes = await within(abortExec, 3000, "Abort interrupt exit did not settle");
+	assert.equal(abortRes.isError, true);
+	assert.equal(abortRes.details.aborted, true);
+	assert.equal(abortRes.details.replReset, true);
+	assert.match(abortRes.details.error, /cancelled by user/);
+	assert.doesNotMatch(abortRes.details.error, /exited with signal SIGTERM/);
+	assert.match(abortRes.details.replResetReason, /execution aborted.*exited with signal SIGTERM/);
+	await new Promise((r) => setTimeout(r, 150));
+	assert.equal(isPidAlive(abortGcPid), false, `Grandchild PID ${abortGcPid} should be terminated when child dies during abort interrupt`);
 });
