@@ -40,20 +40,20 @@ import {
 	buildReplPromptGuidelines,
 	buildReplResetNotice,
 	CODEMODE_TOOL_NAME,
+	REPL_COMPACTION_MESSAGE_TYPE,
+	REPL_COMPACTION_NOTICE,
 	REPL_PROMPT_SNIPPET,
 	REPL_RESET_MESSAGE_TYPE,
 } from "./prompt.ts";
 import { replRenderers } from "./renderer.ts";
 import { processImage, type ProcessImageOptions } from "./vendor/pi-codemode/image-process.ts";
 import {
-	appendAliveCompactionNotice,
 	branchNeedsReplResetNotice,
 	canAdoptReloadHandoff,
 	sessionStartReasonLabel,
 	storeReloadHandoff,
 	takeReloadHandoff,
 	treeSwitchChangesReplState,
-	type AliveCompactionSummary,
 } from "./session-state.ts";
 
 export {
@@ -88,14 +88,12 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 		let idleExitNoticePending = false;
 		let pendingResetReason: string | undefined = "new Pi process started";
 		let resetNoticeSentForCurrentState = false;
-		let aliveCompactionSummary: AliveCompactionSummary | undefined;
 		let listedDirectTools: Set<string> | undefined;
 		let supportsPromptSections: boolean | undefined;
 
 		function handleUnexpectedExit(reason: string): void {
 			pendingResetReason = reason;
 			idleExitNoticePending = true;
-			aliveCompactionSummary = undefined;
 			resetNoticeSentForCurrentState = false;
 		}
 
@@ -303,7 +301,6 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 				});
 
 				if (result.details?.replReset) {
-					aliveCompactionSummary = undefined;
 					pendingResetReason = undefined;
 					resetNoticeSentForCurrentState = true;
 				} else if (!result.details?.busy && currentRuntime.hasExecuted) {
@@ -349,13 +346,11 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 					runtime.setOnUnexpectedExit(handleUnexpectedExit);
 					pendingResetReason = undefined;
 					resetNoticeSentForCurrentState = false;
-					aliveCompactionSummary = handoff.aliveCompactionSummary;
 					return;
 				}
 				handoff.runtime.close();
 			}
 
-			aliveCompactionSummary = undefined;
 			if (!runtime || !runtime.hasExecuted) {
 				pendingResetReason = sessionStartReasonLabel(event.reason);
 				resetNoticeSentForCurrentState = false;
@@ -416,19 +411,15 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 
 		pi.on("session_compact", (event) => {
 			if (runtime && !runtime.closed && runtime.hasExecuted && event.compactionEntry) {
-				aliveCompactionSummary = {
-					timestamp: new Date(event.compactionEntry.timestamp).getTime(),
-					summary: event.compactionEntry.summary,
-				};
-			} else {
-				aliveCompactionSummary = undefined;
+				pi.sendMessage(
+					{
+						customType: REPL_COMPACTION_MESSAGE_TYPE,
+						content: REPL_COMPACTION_NOTICE,
+						display: true,
+					},
+					{ triggerTurn: false },
+				);
 			}
-		});
-
-		pi.on("context_with_system", (event) => {
-			if (!aliveCompactionSummary || !Array.isArray(event.messages)) return;
-			const nextMessages = appendAliveCompactionNotice(event.messages, aliveCompactionSummary);
-			return nextMessages ? { messages: nextMessages } : undefined;
 		});
 
 		pi.on("session_tree", (event, ctx) => {
@@ -467,7 +458,6 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 					runtime: handedOff,
 					cwd: handedOffCwd,
 					defaultTimeout: config.getEffectiveDefaultTimeout(),
-					aliveCompactionSummary,
 				});
 			} else {
 				closeRuntime();

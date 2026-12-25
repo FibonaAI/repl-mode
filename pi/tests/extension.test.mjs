@@ -68,14 +68,14 @@ async function loadPiPackages() {
 	return cachedPiPackages;
 }
 
-function makeAssistantMessage(model, content, stopReason) {
+function makeAssistantMessage(model, content, stopReason, usage) {
 	return {
 		role: "assistant",
 		content,
 		api: model.api,
 		provider: model.provider,
 		model: model.id,
-		usage: {
+		usage: usage ?? {
 			input: 10,
 			output: 10,
 			cacheRead: 0,
@@ -96,7 +96,7 @@ function createScriptedStreamFn(ai, steps) {
 		const step = steps[stepIndex++];
 		assert.ok(step, `Unexpected extra LLM call #${stepIndex}`);
 		const stream = ai.createAssistantMessageEventStream();
-		const msg = makeAssistantMessage(model, step.content, step.stopReason);
+		const msg = makeAssistantMessage(model, step.content, step.stopReason, step.usage);
 		queueMicrotask(() => {
 			stream.push({ type: "start", partial: msg });
 			stream.push({ type: "done", reason: step.stopReason, message: msg });
@@ -1227,7 +1227,8 @@ test("pi-repl-mode resets live REPL across /tree when branch diff crosses a code
 	assert.equal(parsed.v2, "undefined");
 });
 
-test("pi-repl-mode appends alive notice to compactionSummary after session_compact when REPL is alive, and skips when unused", async (t) => {
+test("pi-repl-mode appends standalone compaction notice after session_compact, stays prefix-stable across later reset, and skips when unused", async (t) => {
+	const { REPL_COMPACTION_MESSAGE_TYPE, REPL_COMPACTION_NOTICE } = await import("../src/prompt.ts");
 	const customCompactFactory = (pi) => {
 		pi.on("session_before_compact", (event) => ({
 			compaction: {
@@ -1238,8 +1239,8 @@ test("pi-repl-mode appends alive notice to compactionSummary after session_compa
 		}));
 	};
 
-	// Case 1: Compaction after codemode has executed -> REPL stays alive and compactionSummary carries notice
-	const { session, seenContexts } = await createTestSession(t, {
+	// Case 1: Manual compaction after codemode has executed -> standalone message appended without mutating compactionSummary
+	const { session, sessionManager, seenContexts } = await createTestSession(t, {
 		initialActiveToolNames: ["read", "bash", "codemode"],
 		settings: { replMode: { mode: "only" }, compaction: { enabled: false, keepRecentTokens: 1 } },
 		extensionFactories: [customCompactFactory],
@@ -1269,7 +1270,19 @@ test("pi-repl-mode appends alive notice to compactionSummary after session_compa
 				stopReason: "toolUse",
 			},
 			{ content: [{ type: "text", text: "still alive" }], stopReason: "stop" },
-			{ content: [{ type: "text", text: "turn 4 ok" }], stopReason: "stop" },
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-3-crash",
+						name: "codemode",
+						arguments: { code: "process.exit(1);" },
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "saw reset" }], stopReason: "stop" },
+			{ content: [{ type: "text", text: "turn after reset" }], stopReason: "stop" },
 		],
 	});
 
@@ -1278,32 +1291,75 @@ test("pi-repl-mode appends alive notice to compactionSummary after session_compa
 	assert.ok(Number.isInteger(pidBefore));
 	await session.prompt("more conversation before compact", { expandPromptTemplates: false });
 
+	const callsBeforeCompact = seenContexts.length;
 	await session.compact();
+	assert.equal(seenContexts.length, callsBeforeCompact, "Manual compaction must not trigger an extra LLM turn");
+
+	// Persisted immediately after the compaction entry in session history
+	const branchAfterCompact = sessionManager.getBranch();
+	const compactionIdx = branchAfterCompact.findIndex((e) => e.type === "compaction");
+	assert.ok(compactionIdx !== -1, "Expected compaction entry in branch");
+	const noticeEntry = branchAfterCompact[compactionIdx + 1];
+	assert.equal(noticeEntry?.type, "custom_message", "Expected standalone custom_message right after compaction");
+	assert.equal(noticeEntry.customType, REPL_COMPACTION_MESSAGE_TYPE);
+	assert.equal(noticeEntry.content, REPL_COMPACTION_NOTICE);
+	assert.equal(noticeEntry.display, true);
+	assert.equal(branchAfterCompact[compactionIdx].summary, "Compacted summary body.");
 
 	await session.prompt("check after compact", { expandPromptTemplates: false });
 	const postCompactCtx = seenContexts[3];
-	const summaryMsgs = postCompactCtx.messages.filter(
-		(m) => m.role === "user" && messageText(m).includes("Compacted summary body."),
+	const nonSystemBeforeReset = postCompactCtx.messages.filter((m) => m.role !== "system");
+	assert.equal(nonSystemBeforeReset[0]?.role, "user");
+	assert.ok(messageText(nonSystemBeforeReset[0]).includes("Compacted summary body."));
+	assert.ok(
+		!messageText(nonSystemBeforeReset[0]).includes("stayed alive across compaction"),
+		"compactionSummary itself must remain unmodified",
 	);
-	assert.equal(summaryMsgs.length, 1, "Expected compaction summary user message in post-compaction request");
-	assert.match(
-		messageText(summaryMsgs[0]),
-		/\[pi-repl-mode\] The persistent Node\.js REPL stayed alive across compaction/,
+
+	const noticeMsgIdx = nonSystemBeforeReset.findIndex(
+		(m) => m.role === "user" && messageText(m) === REPL_COMPACTION_NOTICE,
 	);
-	assert.ok(!messageText(summaryMsgs[0]).includes("is fresh"), "Should not report REPL as fresh when alive");
+	const checkPromptIdx = nonSystemBeforeReset.findIndex(
+		(m) => m.role === "user" && messageText(m) === "check after compact",
+	);
+	assert.ok(noticeMsgIdx > 0, "Expected standalone compaction notice after compactionSummary");
+	assert.ok(noticeMsgIdx < checkPromptIdx, "Expected compaction notice before the next user prompt");
+	assert.ok(
+		!nonSystemBeforeReset.some((m) => m.role === "user" && messageText(m).includes("is fresh")),
+		"Should not report REPL as fresh when alive",
+	);
 
 	const r2 = session.messages.filter((m) => m.role === "toolResult").at(-1);
 	const parsed = JSON.parse(messageText(r2));
 	assert.equal(parsed.pid, pidBefore, "REPL child process must survive compaction");
 	assert.equal(parsed.keptAfterCompact, 42);
 
-	// Subsequent turn keeps the exact same compaction summary text (prompt-cache stable)
-	await session.prompt("follow-up after compact", { expandPromptTemplates: false });
-	const turn4Summary = seenContexts[5].messages.find(
-		(m) => m.role === "user" && messageText(m).includes("Compacted summary body."),
+	const summaryTextBeforeReset = messageText(nonSystemBeforeReset[0]);
+	const noticeTextBeforeReset = messageText(nonSystemBeforeReset[noticeMsgIdx]);
+
+	// Trigger a REPL reset AFTER compaction in the same Pi process -> prefix must stay byte-for-byte identical
+	await session.prompt("crash repl after compact", { expandPromptTemplates: false });
+	const crashResult = session.messages.filter((m) => m.role === "toolResult").at(-1);
+	assert.equal(crashResult?.details?.replReset, true, "Expected replReset on child crash");
+
+	await session.prompt("follow-up after reset", { expandPromptTemplates: false });
+	const postResetCtx = seenContexts[seenContexts.length - 1];
+	const nonSystemAfterReset = postResetCtx.messages.filter((m) => m.role !== "system");
+	assert.equal(
+		messageText(nonSystemAfterReset[0]),
+		summaryTextBeforeReset,
+		"messages[0] compactionSummary must remain byte-for-byte identical after subsequent replReset",
 	);
-	assert.ok(turn4Summary);
-	assert.equal(messageText(turn4Summary), messageText(summaryMsgs[0]));
+	assert.equal(
+		messageText(nonSystemAfterReset[noticeMsgIdx]),
+		noticeTextBeforeReset,
+		"Standalone compaction notice must remain byte-for-byte identical at the same index after replReset",
+	);
+	const resetToolResult = nonSystemAfterReset.find(
+		(m) => m.role === "toolResult" && m.toolCallId === "call-3-crash",
+	);
+	assert.ok(resetToolResult, "Expected replReset tool result at the tail of history");
+	assert.match(messageText(resetToolResult), /REPL reset|exited/i);
 
 	// Case 2: Compaction before codemode has ever executed -> no alive notice added
 	const unused = await createTestSession(t, {
@@ -1319,12 +1375,188 @@ test("pi-repl-mode appends alive notice to compactionSummary after session_compa
 	await unused.session.prompt("hello without repl", { expandPromptTemplates: false });
 	await unused.session.prompt("second message without repl", { expandPromptTemplates: false });
 	await unused.session.compact();
-	await unused.session.prompt("after compact without repl", { expandPromptTemplates: false });
-	const unusedSummary = unused.seenContexts[2].messages.find(
-		(m) => m.role === "user" && messageText(m).includes("Compacted summary body."),
+	assert.ok(
+		!unused.sessionManager
+			.getBranch()
+			.some((e) => e.type === "custom_message" && e.customType === REPL_COMPACTION_MESSAGE_TYPE),
+		"Must not append compaction notice when codemode never executed",
 	);
-	assert.ok(unusedSummary);
-	assert.ok(!messageText(unusedSummary).includes("stayed alive across compaction"));
+	await unused.session.prompt("after compact without repl", { expandPromptTemplates: false });
+	const unusedUserTexts = unused.seenContexts[2].messages.filter((m) => m.role === "user").map(messageText);
+	assert.ok(unusedUserTexts.some((txt) => txt.includes("Compacted summary body.")));
+	assert.ok(!unusedUserTexts.some((txt) => txt.includes("stayed alive across compaction")));
+});
+
+test("pi-repl-mode appends standalone compaction notice during auto-compaction without triggering an extra turn", async (t) => {
+	const { REPL_COMPACTION_MESSAGE_TYPE, REPL_COMPACTION_NOTICE } = await import("../src/prompt.ts");
+	const compactEvents = [];
+	const customCompactFactory = (pi) => {
+		pi.on("session_before_compact", (event) => ({
+			compaction: {
+				summary: "Auto-compacted summary body.",
+				firstKeptEntryId: event.preparation.firstKeptEntryId,
+				tokensBefore: event.preparation.tokensBefore,
+			},
+		}));
+		pi.on("session_compact", (event) => {
+			compactEvents.push({ reason: event.reason, willRetry: event.willRetry });
+		});
+	};
+
+	const highUsage = {
+		input: 127500,
+		output: 100,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: 127600,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	};
+
+	const { session, sessionManager, seenContexts } = await createTestSession(t, {
+		initialActiveToolNames: ["read", "bash", "codemode"],
+		settings: { replMode: { mode: "only" }, compaction: { enabled: true, reserveTokens: 1000, keepRecentTokens: 1 } },
+		extensionFactories: [customCompactFactory],
+		steps: [
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-auto-1",
+						name: "codemode",
+						arguments: { code: "var autoState = 77; console.log(autoState);" },
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "saved 77" }], stopReason: "stop" },
+			{ content: [{ type: "text", text: "threshold reached" }], stopReason: "stop", usage: highUsage },
+			{ content: [{ type: "text", text: "turn after auto-compact" }], stopReason: "stop" },
+		],
+	});
+
+	await session.prompt("initialize repl state", { expandPromptTemplates: false });
+	assert.equal(seenContexts.length, 2);
+	assert.equal(compactEvents.length, 0);
+
+	// This turn's assistant response crosses contextWindow - reserveTokens and triggers post-run threshold auto-compaction
+	await session.prompt("trigger auto compaction", { expandPromptTemplates: false });
+	assert.equal(compactEvents.length, 1, "Expected threshold auto-compaction to fire once");
+	assert.deepEqual(compactEvents[0], { reason: "threshold", willRetry: false });
+	assert.equal(seenContexts.length, 3, "Auto-compaction compaction notice must NOT trigger an extra LLM turn");
+
+	// Persisted right after compaction entry once the run finishes
+	const branch = sessionManager.getBranch();
+	const compactionIdx = branch.findIndex((e) => e.type === "compaction");
+	assert.ok(compactionIdx !== -1, "Expected compaction entry in branch");
+	const noticeEntry = branch[compactionIdx + 1];
+	assert.equal(noticeEntry?.type, "custom_message");
+	assert.equal(noticeEntry.customType, REPL_COMPACTION_MESSAGE_TYPE);
+	assert.equal(noticeEntry.content, REPL_COMPACTION_NOTICE);
+
+	// Next turn sees unmodified compactionSummary followed by standalone compaction notice before user prompt
+	await session.prompt("continue after auto compaction", { expandPromptTemplates: false });
+	assert.equal(seenContexts.length, 4);
+	const nextUserTexts = seenContexts[3].messages.filter((m) => m.role === "user").map(messageText);
+	const summaryIdx = nextUserTexts.findIndex((txt) => txt.includes("Auto-compacted summary body."));
+	const noticeIdx = nextUserTexts.findIndex((txt) => txt === REPL_COMPACTION_NOTICE);
+	const promptIdx = nextUserTexts.findIndex((txt) => txt === "continue after auto compaction");
+	assert.equal(summaryIdx, 0);
+	assert.ok(!nextUserTexts[0].includes("stayed alive across compaction"));
+	assert.ok(noticeIdx > summaryIdx && noticeIdx < promptIdx, `Unexpected order: ${JSON.stringify(nextUserTexts)}`);
+});
+
+test("pi-repl-mode still emits fresh REPL reset notice after Pi restarts/resumes past a persisted compaction notice", async (t) => {
+	const { codingAgent } = await loadPiPackages();
+	const { REPL_COMPACTION_MESSAGE_TYPE, REPL_COMPACTION_NOTICE } = await import("../src/prompt.ts");
+	const sharedRoot = mkdtempSync(join(tmpdir(), "pi-repl-compact-resume-test-"));
+	const sharedCwd = join(sharedRoot, "workspace");
+	const sharedAgentDir = join(sharedRoot, "agent");
+	const sessionsDir = join(sharedRoot, "sessions");
+	mkdirSync(sharedCwd, { recursive: true });
+	mkdirSync(sharedAgentDir, { recursive: true });
+	mkdirSync(sessionsDir, { recursive: true });
+	t.after(() => rmSync(sharedRoot, { force: true, recursive: true }));
+
+	const customCompactFactory = (pi) => {
+		pi.on("session_before_compact", (event) => ({
+			compaction: {
+				summary: "Persisted compaction summary.",
+				firstKeptEntryId: event.preparation.firstKeptEntryId,
+				tokensBefore: event.preparation.tokensBefore,
+			},
+		}));
+	};
+
+	// Session 1: run codemode, compact (appending standalone compaction notice), persist JSONL, and exit
+	const sm1 = codingAgent.SessionManager.create(sharedCwd, sessionsDir);
+	const s1 = await createTestSession(t, {
+		cwd: sharedCwd,
+		agentDir: sharedAgentDir,
+		sessionManager: sm1,
+		initialActiveToolNames: ["read", "bash", "codemode"],
+		settings: { replMode: { mode: "only" }, compaction: { enabled: false, keepRecentTokens: 1 } },
+		extensionFactories: [customCompactFactory],
+		steps: [
+			{
+				content: [
+					{
+						type: "toolCall",
+						id: "call-persist-1",
+						name: "codemode",
+						arguments: { code: "var persistedVar = 123; console.log(persistedVar);" },
+					},
+				],
+				stopReason: "toolUse",
+			},
+			{ content: [{ type: "text", text: "stored 123" }], stopReason: "stop" },
+			{ content: [{ type: "text", text: "second turn before compact" }], stopReason: "stop" },
+		],
+	});
+	await s1.session.prompt("save 123", { expandPromptTemplates: false });
+	await s1.session.prompt("more context", { expandPromptTemplates: false });
+	await s1.session.compact();
+
+	const sessionFile = sm1.getSessionFile();
+	assert.ok(sessionFile && existsSync(sessionFile));
+	const rawLines = readFileSync(sessionFile, "utf8")
+		.trim()
+		.split("\n")
+		.map((line) => JSON.parse(line));
+	const jsonlCompactionIdx = rawLines.findIndex((e) => e.type === "compaction");
+	assert.ok(jsonlCompactionIdx !== -1, "Expected compaction entry in JSONL transcript");
+	assert.equal(rawLines[jsonlCompactionIdx + 1]?.type, "custom_message");
+	assert.equal(rawLines[jsonlCompactionIdx + 1]?.customType, REPL_COMPACTION_MESSAGE_TYPE);
+	assert.equal(rawLines[jsonlCompactionIdx + 1]?.content, REPL_COMPACTION_NOTICE);
+	await s1.cleanup();
+
+	// Session 2: reopen session in a brand-new Pi process/extension instance
+	const sm2 = codingAgent.SessionManager.open(sessionFile, sessionsDir);
+	const s2 = await createTestSession(t, {
+		cwd: sharedCwd,
+		agentDir: sharedAgentDir,
+		sessionManager: sm2,
+		initialActiveToolNames: ["read", "bash", "codemode"],
+		settings: { replMode: { mode: "only" } },
+		steps: [{ content: [{ type: "text", text: "acknowledged fresh repl" }], stopReason: "stop" }],
+	});
+
+	await s2.session.prompt("resume after restart", { expandPromptTemplates: false });
+	const resumedUserTexts = s2.seenContexts[0].messages.filter((m) => m.role === "user").map(messageText);
+	const summaryIdx = resumedUserTexts.findIndex((txt) => txt.includes("Persisted compaction summary."));
+	const compactionNoticeIdx = resumedUserTexts.findIndex((txt) => txt === REPL_COMPACTION_NOTICE);
+	const resetNoticeIdx = resumedUserTexts.findIndex(
+		(txt) => txt === "[pi-repl-mode] The persistent Node.js REPL is fresh (new Pi process started).",
+	);
+	const promptIdx = resumedUserTexts.findIndex((txt) => txt === "resume after restart");
+
+	assert.equal(summaryIdx, 0, "Expected unmodified compaction summary first");
+	assert.ok(!resumedUserTexts[0].includes("stayed alive across compaction"));
+	assert.ok(compactionNoticeIdx > summaryIdx, "Expected persisted compaction notice after summary");
+	assert.ok(
+		resetNoticeIdx > compactionNoticeIdx,
+		`Expected fresh REPL reset notice AFTER persisted compaction notice, got: ${JSON.stringify(resumedUserTexts)}`,
+	);
+	assert.ok(resetNoticeIdx < promptIdx, "Expected fresh REPL reset notice BEFORE the new user prompt");
 });
 
 test("pi-repl-mode exposes optional timeout parameter (default 300s), enforces per-cell timeout, and renders timeout in call header", async (t) => {

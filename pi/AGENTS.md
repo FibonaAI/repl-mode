@@ -8,9 +8,9 @@ Package-specific guidance for `pi/`. See root `AGENTS.md` for the shared cross-p
 
 ## Layout
 
-- `src/index.ts` — Extension entry point (`createReplModeExtension`, default export). Wires `codemode` registration, runtime lifecycle, and hooks (`session_start`, `before_agent_start`, `session_compact`, `context_with_system`, `session_tree`, `session_shutdown`).
+- `src/index.ts` — Extension entry point (`createReplModeExtension`, default export). Wires `codemode` registration, runtime lifecycle, and hooks (`session_start`, `before_agent_start`, `session_compact`, `session_tree`, `session_shutdown`).
 - `src/config.ts` — CLI flag registration (`--repl-mode`, `--repl-tool-protocol`, `--repl-package-install`), independent `replMode` settings resolution, opt-in `$REPL_ENV` setup, and `getPendingNamespaces` access.
-- `src/session-state.ts` — `/reload` hot handoff (with runtime source fingerprinting), `/tree` branch-diff analysis, reset-notice eligibility, and compaction-alive notice injection.
+- `src/session-state.ts` — `/reload` hot handoff (with runtime source fingerprinting), `/tree` branch-diff analysis, and reset-notice eligibility.
 - `src/prompt.ts` — Mode-independent prompt copy (`buildReplToolIntro`, `REPL_PROMPT_SNIPPET`, `buildReplPromptGuidelines`, Pi-only `buildModelReference`, plus capability-only lines for `TOOL_BRIDGE_LINES` when `hasCallableTools` and `$REPL_ENV` when `allowPackageInstall`).
 - `src/freeform.ts` — Optional `freeform` wire-protocol grammar and `// @options:` timeout parser.
 - `src/vendor/pi-codemode/` — Read-only modules synced from the installed Pi release (`names`, `declarations`, `ranking`, `discovery` from `@earendil-works/pi-codemode`; `model-globals.ts` and `image-process.ts` from `@earendil-works/pi-coding-agent` published source maps). Synced via `node pi/scripts/sync-pi-codemode.mjs` and verified byte-for-byte by `tests/loadout-parity.test.mjs`.

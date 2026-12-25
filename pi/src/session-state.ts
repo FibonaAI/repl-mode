@@ -2,7 +2,7 @@ import { statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { NodeReplRuntime } from "./node-repl.ts";
-import { CODEMODE_TOOL_NAME, REPL_COMPACTION_NOTICE, REPL_RESET_MESSAGE_TYPE } from "./prompt.ts";
+import { CODEMODE_TOOL_NAME, REPL_RESET_MESSAGE_TYPE } from "./prompt.ts";
 
 const RELOAD_HANDOFF_KEY = Symbol.for("pi-repl-mode.reload-handoff");
 const RELOAD_HANDOFF_TTL_MS = 10_000;
@@ -18,11 +18,6 @@ const RUNTIME_SOURCE_PATHS = [
 	fileURLToPath(new URL("./output-format.mjs", import.meta.url)),
 ];
 
-export interface AliveCompactionSummary {
-	timestamp: number;
-	summary: string;
-}
-
 export interface ReloadHandoffEntry {
 	runtime: NodeReplRuntime;
 	cwd: string;
@@ -30,7 +25,6 @@ export interface ReloadHandoffEntry {
 	outputDir: string;
 	defaultTimeout: number;
 	fingerprint: string;
-	aliveCompactionSummary: AliveCompactionSummary | undefined;
 	timer: ReturnType<typeof setTimeout>;
 }
 
@@ -70,11 +64,10 @@ export function storeReloadHandoff(
 		runtime: NodeReplRuntime;
 		cwd: string;
 		defaultTimeout: number;
-		aliveCompactionSummary: AliveCompactionSummary | undefined;
 	},
 ): void {
 	const map = getReloadHandoffMap();
-	const { runtime, cwd, defaultTimeout, aliveCompactionSummary } = params;
+	const { runtime, cwd, defaultTimeout } = params;
 	const timer = setTimeout(() => {
 		const pending = map.get(sessionId);
 		if (pending?.runtime === runtime) {
@@ -91,7 +84,6 @@ export function storeReloadHandoff(
 		outputDir: runtime.outputDir,
 		defaultTimeout,
 		fingerprint: getRuntimeFingerprint(),
-		aliveCompactionSummary,
 		timer,
 	});
 }
@@ -220,27 +212,4 @@ export function branchNeedsReplResetNotice(entries: readonly SessionEntry[]): bo
 		}
 	}
 	return false;
-}
-
-export function appendAliveCompactionNotice<T extends { role?: string; timestamp?: number; summary?: string }>(
-	messages: readonly T[],
-	target: AliveCompactionSummary,
-): T[] | undefined {
-	let changed = false;
-	const nextMessages = messages.map((message) => {
-		if (
-			message.role === "compactionSummary" &&
-			message.timestamp === target.timestamp &&
-			message.summary === target.summary &&
-			!message.summary.includes(REPL_COMPACTION_NOTICE)
-		) {
-			changed = true;
-			return {
-				...message,
-				summary: `${message.summary}\n\n${REPL_COMPACTION_NOTICE}`,
-			};
-		}
-		return message;
-	});
-	return changed ? nextMessages : undefined;
 }
