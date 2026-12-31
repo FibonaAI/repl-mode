@@ -7,6 +7,7 @@
 ## 功能
 
 - **持久 Bun REPL**：在 OpenCode 内置的 Bun 上以子进程运行，支持 Bun 和 Node.js API 及顶层 `await`，状态在多轮之间保留。
+- **调用说明**：默认的 JSON 调用必填 `code` 和 `description`，可选 `timeout`（秒）。插件把描述作为运行进度和结果的标题传给 OpenCode。
 - **三种模式**（`on` → `only` → `pure`）：
   - `on`：保留直接工具，并加上 `codemode`。
   - `only`：隐藏直接工具，在 `codemode` 里通过 `tools.*` 调用。
@@ -51,6 +52,17 @@ opencode plugin add opencode-repl-mode
 | `outputDir` | `~/.local/share/opencode/opencode-repl-mode/outputs/<sessionId>` | 保存长输出和图片的目录。默认目录下的旧会话会自动清理（7 天过期、100 MiB 上限）。 |
 | `excludeTools` | `[]` | 完全移除的工具 ID。 |
 | `keepTopLevelTools` | `[]` | 在 `only` 和 `pure` 模式下仍作为直接工具保留的工具 ID。 |
+
+## Freeform
+
+在插件的 `options` 中设置 `"toolProtocol": "freeform"`。如果模型未声明支持文本格式的 Freeform，OpenCode 会回退到 JSON。
+
+OpenCode 会解析首行的 `// @options:`，其余内容作为 `code`。`description` 必填，`timeout` 可选，单位为秒。以前只写代码或只指定超时时间的调用需要补上描述。
+
+```js
+// @options: {"description":"列出当前目录的文件","timeout":15}
+console.log(require("node:fs").readdirSync("."))
+```
 
 ## 开发
 

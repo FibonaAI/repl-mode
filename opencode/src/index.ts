@@ -22,6 +22,8 @@ import {
   CODEMODE_TOOL_NAME,
   REPL_COMPACTION_NOTICE,
 } from "./prompt.ts";
+import { formatCellDescription } from "./shared/output-format.ts";
+import { CELL_DESCRIPTION_OPTIONS } from "./shared/prompt-core.ts";
 import { resolveMaxMemoryMiB, resolveMemoryWarningRatio } from "./shared/repl-memory.ts";
 
 export { CODEMODE_TOOL_NAME };
@@ -435,13 +437,14 @@ export function createReplModePlugin(defaultOptions: ReplModePluginOptions = {})
                 type: "string",
                 description: "JavaScript source to run in the persistent Bun REPL.",
               },
+              description: { type: "string", ...CELL_DESCRIPTION_OPTIONS },
               timeout: {
                 type: "number",
                 exclusiveMinimum: 0,
                 description: `Optional cell timeout in seconds (default ${opts.defaultTimeout}).`,
               },
             },
-            required: ["code"],
+            required: ["code", "description"],
             additionalProperties: false,
           },
           // OpenCode uses raw-code calls only when the model's `capabilities.freeform` allows it; JSON otherwise.
@@ -450,15 +453,15 @@ export function createReplModePlugin(defaultOptions: ReplModePluginOptions = {})
             codemode: false,
           },
           async execute(rawArgs, toolCtx) {
-            const args = rawArgs as { code?: unknown; timeout?: unknown } | undefined;
-            if (
-              args?.timeout !== undefined &&
-              (typeof args.timeout !== "number" || !Number.isFinite(args.timeout) || args.timeout <= 0)
-            ) {
+            const args = rawArgs as { code?: unknown; description?: unknown; timeout?: unknown } | undefined;
+            const description = formatCellDescription(args?.description);
+            const title = description || CODEMODE_TOOL_NAME;
+            // OpenCode can pass raw JSON arguments to plugins without schema validation.
+            function invalidInput(content: string) {
               return {
-                content: "Expected `timeout` to be a finite positive number of seconds.",
+                content,
                 metadata: {
-                  title: `${CODEMODE_TOOL_NAME} (error)`,
+                  title: `${title} (error)`,
                   truncated: false,
                   aborted: false,
                   timedOut: false,
@@ -467,6 +470,22 @@ export function createReplModePlugin(defaultOptions: ReplModePluginOptions = {})
                 },
               };
             }
+            if (typeof args?.code !== "string" || !args.code.trim()) {
+              return invalidInput("Expected non-empty JavaScript source in `code`.");
+            }
+            if (!description) {
+              return invalidInput("Expected a non-empty string in `description`.");
+            }
+            if (
+              args.timeout !== undefined &&
+              (typeof args.timeout !== "number" || !Number.isFinite(args.timeout) || args.timeout <= 0)
+            ) {
+              return invalidInput("Expected `timeout` to be a finite positive number of seconds.");
+            }
+            if (Object.keys(args).some((key) => key !== "code" && key !== "description" && key !== "timeout")) {
+              return invalidInput("Only `code`, `description` and `timeout` are supported.");
+            }
+            if (description) await toolCtx?.progress?.({ title });
             const sessionId = toolCtx?.sessionID || "default";
             const { state, runtime } = ensureSessionRuntime(sessionId);
             // The REPL can die between two calls of the same turn, before any context hook runs.
@@ -478,7 +497,7 @@ export function createReplModePlugin(defaultOptions: ReplModePluginOptions = {})
               return {
                 content: `${buildReplResetNotice(reason)} This cell was not executed; previous in-memory bindings were cleared.`,
                 metadata: {
-                  title: `${CODEMODE_TOOL_NAME} (reset)`,
+                  title: `${title} (reset)`,
                   truncated: false,
                   aborted: false,
                   timedOut: false,
@@ -511,9 +530,9 @@ export function createReplModePlugin(defaultOptions: ReplModePluginOptions = {})
             state.pendingResetReason = undefined;
 
             try {
-              const result = await runtime.execute(args?.code ?? "", {
+              const result = await runtime.execute(args.code, {
                 id: toolCtx?.id,
-                timeout: args?.timeout,
+                timeout: args.timeout,
                 maxViewChars: opts.maxViewChars,
                 maxLineChars: opts.maxLineChars,
                 memoryWarningRatio: opts.memoryWarningRatio,
@@ -542,14 +561,14 @@ export function createReplModePlugin(defaultOptions: ReplModePluginOptions = {})
                 content: finalContent,
                 metadata: {
                   title: details.timedOut
-                    ? `${CODEMODE_TOOL_NAME} (timed out)`
+                    ? `${title} (timed out)`
                     : details.aborted
-                      ? `${CODEMODE_TOOL_NAME} (aborted)`
+                      ? `${title} (aborted)`
                       : details.busy
-                        ? `${CODEMODE_TOOL_NAME} (busy)`
+                        ? `${title} (busy)`
                         : result.isError
-                          ? `${CODEMODE_TOOL_NAME} (error)`
-                          : CODEMODE_TOOL_NAME,
+                          ? `${title} (error)`
+                          : title,
                   truncated: Boolean(details.truncated),
                   ...(details.fullOutputPath ? { outputPath: details.fullOutputPath } : {}),
                   ...(details.imageCount ? { imageCount: details.imageCount } : {}),

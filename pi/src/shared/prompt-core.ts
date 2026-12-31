@@ -4,6 +4,11 @@ import { DEFAULT_MAX_MEMORY_MIB } from "./repl-memory.ts";
 
 export const CODEMODE_TOOL_NAME = "codemode";
 
+/** Schema options for the user-visible description of one codemode call. */
+export const CELL_DESCRIPTION_OPTIONS = {
+	description: "Briefly describe what this code does in the user's language.",
+};
+
 export type ReplMode = "on" | "only" | "pure";
 
 export interface ReplPromptGuidelinesOptions {

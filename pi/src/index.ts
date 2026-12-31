@@ -26,7 +26,7 @@ import {
 	type ReplModeExtensionOptions,
 	type ReplModeSettings,
 } from "./config.ts";
-import { readFreeformTimeout, REPL_FREEFORM_SAMPLING } from "./freeform.ts";
+import { readFreeformOptions, REPL_FREEFORM_SAMPLING } from "./freeform.ts";
 import {
 	getReplDirectCallError,
 	getScriptReach,
@@ -51,6 +51,8 @@ import {
 	REPL_PROMPT_SNIPPET,
 	REPL_RESET_MESSAGE_TYPE,
 } from "./prompt.ts";
+import { formatCellDescription } from "./shared/output-format.ts";
+import { CELL_DESCRIPTION_OPTIONS } from "./shared/prompt-core.ts";
 import type { MemoryWarningInfo } from "./shared/repl-memory.ts";
 import { replRenderers } from "./renderer.ts";
 import { processImage, type ProcessImageOptions } from "./vendor/pi-codemode/image-process.ts";
@@ -181,30 +183,6 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 			return runtime;
 		}
 
-		function formatTimeoutDescription(): string {
-			return `Optional cell timeout in seconds (default ${config.getEffectiveDefaultTimeout()}).`;
-		}
-
-		const codemodeParameters = Type.Object(
-			{
-				code: Type.String({
-					description: "JavaScript source to run in the persistent Node.js REPL.",
-				}),
-				timeout: Type.Optional(
-					Type.Number({
-						exclusiveMinimum: 0,
-						description: formatTimeoutDescription(),
-					}),
-				),
-			},
-			{ additionalProperties: false },
-		);
-
-		function syncTimeoutSchemaDescription(): void {
-			const timeoutProp = codemodeParameters.properties.timeout as { description?: string };
-			timeoutProp.description = formatTimeoutDescription();
-		}
-
 		pi.registerTool({
 			name: CODEMODE_TOOL_NAME,
 			label: CODEMODE_TOOL_NAME,
@@ -223,9 +201,26 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 			get constrainedSampling() {
 				return config.useFreeform() ? REPL_FREEFORM_SAMPLING : undefined;
 			},
-			parameters: codemodeParameters,
+			get parameters() {
+				const description = Type.String(CELL_DESCRIPTION_OPTIONS);
+				return Type.Object(
+					{
+						code: Type.String({
+							description: "JavaScript source to run in the persistent Node.js REPL.",
+						}),
+						// Pi's grammar protocol maps raw source to exactly one required string property.
+						description: config.useFreeform() ? Type.Optional(description) : description,
+						timeout: Type.Optional(
+							Type.Number({
+								exclusiveMinimum: 0,
+								description: `Optional cell timeout in seconds (default ${config.getEffectiveDefaultTimeout()}).`,
+							}),
+						),
+					},
+					{ additionalProperties: false },
+				);
+			},
 			prepareLoadout(loadout) {
-				syncTimeoutSchemaDescription();
 				return prepareReplLoadout(loadout, {
 					modelReference,
 					freeform: config.useFreeform(),
@@ -265,7 +260,7 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 					};
 				}
 
-				const rawParams = params as { code?: unknown; timeout?: unknown } | null | undefined;
+				const rawParams = params as { code?: unknown; description?: unknown; timeout?: unknown } | null | undefined;
 				const rawCode = rawParams?.code;
 				if (typeof rawCode !== "string" || !rawCode.trim()) {
 					return {
@@ -276,9 +271,12 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 				}
 
 				let rawTimeout = rawParams?.timeout;
-				if (config.useFreeform() && rawTimeout === undefined) {
+				// A JSON fallback carries the description directly rather than in the source.
+				if (config.useFreeform() && rawParams?.description === undefined) {
 					try {
-						rawTimeout = readFreeformTimeout(rawCode);
+						const options = readFreeformOptions(rawCode);
+						if (!options.source.trim()) throw new Error("@options must be followed by JavaScript source.");
+						rawTimeout ??= options.timeout;
 					} catch (error) {
 						return {
 							content: [{ type: "text", text: (error as Error).message }],
@@ -286,6 +284,12 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 							isError: true,
 						};
 					}
+				} else if (!formatCellDescription(rawParams?.description)) {
+					return {
+						content: [{ type: "text", text: "Expected a non-empty string in `description`." }],
+						details: { calls: [] },
+						isError: true,
+					};
 				}
 				if (rawTimeout !== undefined && (typeof rawTimeout !== "number" || !Number.isFinite(rawTimeout) || rawTimeout <= 0)) {
 					return {
@@ -389,7 +393,6 @@ export function createReplModeExtension(options: ReplModeExtensionOptions = {}):
 		});
 
 		pi.on("session_start", (event, ctx) => {
-			syncTimeoutSchemaDescription();
 			pendingMemoryWarning = undefined;
 			const envDir = config.resolveActiveEnvDir();
 			const sessionId = resolveSessionId(ctx);

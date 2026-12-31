@@ -267,6 +267,7 @@ test("opencode-repl-mode (mode=only): collapses all tools into codemode, leaves 
           toolCall: {
             name: "codemode",
             args: {
+              description: "Read the workspace and load the skill",
               code: `
                 var persisted = await tools.read({ path: "hello.txt" });
                 var skillOut = await tools.skill({ id: "demo-skill" });
@@ -282,6 +283,7 @@ test("opencode-repl-mode (mode=only): collapses all tools into codemode, leaves 
           toolCall: {
             name: "codemode",
             args: {
+              description: "Show the image and check state",
               code: `
                 image("dot.png");
                 console.log("TURN2:" + Boolean(persisted?.content?.includes("hello-from-workspace")));
@@ -303,7 +305,11 @@ test("opencode-repl-mode (mode=only): collapses all tools into codemode, leaves 
 
     const codemodeTool = firstReq.tools.find((t) => t.name === "codemode");
     const params = codemodeTool?.parameters ?? codemodeTool?.function?.parameters;
-    assert.deepEqual(params.required, ["code"]);
+    assert.deepEqual(Object.keys(params.properties).sort(), ["code", "description", "timeout"]);
+    assert.deepEqual(params.required, ["code", "description"]);
+    const firstResult = run.events.find((event) => event.type === "tool_use").part.state;
+    assert.equal(firstResult.metadata.metadata.title, "Read the workspace and load the skill");
+    assert.equal(params.properties.description.type, "string");
     assert.equal(params.$comment, undefined, "Internal catalog tag must be stripped before sending schema to model");
     assert.equal(params.properties.code.type, "string");
     assert.match(params.properties.code.description, /persistent Bun REPL/);
@@ -369,6 +375,7 @@ test("opencode-repl-mode (mode=on + allowPackageInstall=true): keeps direct tool
           toolCall: {
             name: "codemode",
             args: {
+              description: "Query available tools",
               code: `
                 const [noteRes, wtRes, modelsFound] = await Promise.all([
                   tools.read({ path: "note.txt" }),
@@ -423,6 +430,31 @@ test("opencode-repl-mode (mode=on + allowPackageInstall=true): keeps direct tool
   }
 });
 
+test("codemode rejects missing or blank descriptions before execution", { skip: !OPENCODE_BIN }, async () => {
+  const code = "var ran = true;";
+  const run = await runOpenCodeWithMockServer({
+    scriptTurns: [
+      { toolCall: { name: "codemode", args: { code } } },
+      { toolCall: { name: "codemode", args: { code, description: " \t" } } },
+      { toolCall: { name: "codemode", args: { code: "console.log(typeof ran)", description: "Check\nstate" } } },
+      { text: "done" },
+    ],
+  });
+  try {
+    assert.equal(run.exitCode, 0, run.stderr);
+    const states = run.events.filter((event) => event.type === "tool_use").map((event) => event.part.state);
+    // OpenCode rejects a missing key before execution; the plugin rejects blank strings.
+    assert.equal(states[0].status, "error");
+    assert.match(states[0].error, /description/);
+    assert.equal(states[1].metadata.metadata.isError, true);
+    assert.match(states[1].output, /description/);
+    assert.equal(states[2].output, "undefined");
+    assert.equal(states[2].metadata.metadata.title, "Check state");
+  } finally {
+    rmSync(run.env.root, { recursive: true, force: true });
+  }
+});
+
 test("opencode-repl-mode enforces per-cell timeout parameter and recovers with fresh REPL", { skip: !OPENCODE_BIN }, async () => {
   let run;
   try {
@@ -433,6 +465,7 @@ test("opencode-repl-mode enforces per-cell timeout parameter and recovers with f
           toolCall: {
             name: "codemode",
             args: {
+              description: "Run until timeout",
               code: "var beforeTimeout = 1; while (true) {}",
               timeout: 0.25,
             },
@@ -442,6 +475,7 @@ test("opencode-repl-mode enforces per-cell timeout parameter and recovers with f
           toolCall: {
             name: "codemode",
             args: {
+              description: "Check state after timeout",
               code: 'console.log("AFTER_TIMEOUT:" + typeof beforeTimeout);',
             },
           },
@@ -452,6 +486,8 @@ test("opencode-repl-mode enforces per-cell timeout parameter and recovers with f
 
     assert.equal(run.exitCode, 0, run.stderr);
     assert.equal(run.primaryRequests.length, 3);
+    const timedOut = run.events.find((event) => event.type === "tool_use").part.state;
+    assert.equal(timedOut.metadata.metadata.title, "Run until timeout (timed out)");
     const turn2Input = JSON.stringify(run.primaryRequests[1].input);
     assert.match(turn2Input, /timed out/i);
     assert.match(turn2Input, /REPL state reset/);
@@ -476,7 +512,9 @@ test("opencode-repl-mode toolProtocol: json by default; freeform only where the 
   // Default stays JSON even when the model supports freeform.
   assert.equal((await firstCodemodeTool({}, FREEFORM_MODEL))?.type, "function");
   // Opting in without catalog support falls back to JSON; the plugin does not override model capabilities.
-  assert.equal((await firstCodemodeTool({ toolProtocol: "freeform" }))?.type, "function");
+  const fallback = await firstCodemodeTool({ toolProtocol: "freeform" });
+  assert.equal(fallback?.type, "function");
+  assert.deepEqual(fallback.parameters.required, ["code", "description"]);
 
   let run;
   try {
@@ -484,8 +522,9 @@ test("opencode-repl-mode toolProtocol: json by default; freeform only where the 
       pluginOptions: { toolProtocol: "freeform" },
       modelCapabilities: FREEFORM_MODEL,
       scriptTurns: [
-        { customToolCall: { name: "codemode", input: '// @options: {"timeout": 15}\nvar ff = "it\'s"; console.log("FREEFORM_OK:" + ff);' } },
-        { customToolCall: { name: "codemode", input: 'console.log("FREEFORM_PERSIST:" + ff);' } },
+        { customToolCall: { name: "codemode", input: '// @options: {"description":"Store a value","timeout":15}\nvar ff = "it\'s"; console.log("FREEFORM_OK:" + ff);' } },
+        { customToolCall: { name: "codemode", input: '// @options: {"description":"Check state"}\nconsole.log("FREEFORM_PERSIST:" + ff);' } },
+        { customToolCall: { name: "codemode", input: 'console.log("SHOULD_NOT_RUN");' } },
         { text: "freeform ok" },
       ],
     });
@@ -493,6 +532,11 @@ test("opencode-repl-mode toolProtocol: json by default; freeform only where the 
     const cmTool = run.primaryRequests[0].tools.find((t) => t.name === "codemode");
     assert.equal(cmTool?.type, "custom");
     assert.match(cmTool?.description ?? "", /\/\/ @options:/);
+    const states = run.events.filter((event) => event.type === "tool_use").map((event) => event.part.state);
+    assert.equal(states[0].metadata.metadata.title, "Store a value");
+    assert.equal(states[1].metadata.metadata.title, "Check state");
+    assert.equal(states[2].status, "error");
+    assert.match(states[2].error, /description/);
     const turn2Input = JSON.stringify(run.primaryRequests[1].input);
     assert.ok(turn2Input.includes("custom_tool_call_output"));
     assert.ok(turn2Input.includes("FREEFORM_OK:it's"));
@@ -512,6 +556,7 @@ test("opencode-repl-mode defaults to mode=pure, which removes built-in file/shel
           toolCall: {
             name: "codemode",
             args: {
+              description: "Inspect pure mode tools",
               code: 'var paths = search({ limit: 50 }).items.map((t) => t.path); console.log("PURE:" + ["tools.read","tools.edit","tools.patch","tools.write","tools.shell","tools.grep","tools.glob"].filter((p) => paths.includes(p)).length + ":web=" + paths.includes("tools.webfetch") + ":skill=" + paths.includes("tools.skill"));',
             },
           },
@@ -550,11 +595,11 @@ test("opencode-repl-mode reports an idle memory reset to the model instead of ru
         {
           toolCall: {
             name: "codemode",
-            args: { code: 'var kept = 1; globalThis.leak = []; setTimeout(() => { for (let i = 0; i < 40; i++) leak.push(Buffer.alloc(8 * 1024 ** 2, 1)); }, 20); console.log("SCHEDULED");' },
+            args: { description: "Schedule a memory increase", code: 'var kept = 1; globalThis.leak = []; setTimeout(() => { for (let i = 0; i < 40; i++) leak.push(Buffer.alloc(8 * 1024 ** 2, 1)); }, 20); console.log("SCHEDULED");' },
           },
         },
-        { delayMs: 3000, toolCall: { name: "codemode", args: { code: 'console.log("SHOULD_NOT_RUN");' } } },
-        { toolCall: { name: "codemode", args: { code: 'console.log("FRESH:" + typeof kept);' } } },
+        { delayMs: 3000, toolCall: { name: "codemode", args: { description: "Check for a pending reset", code: 'console.log("SHOULD_NOT_RUN");' } } },
+        { toolCall: { name: "codemode", args: { description: "Inspect the fresh REPL", code: 'console.log("FRESH:" + typeof kept);' } } },
         { text: "done" },
       ],
     });
@@ -593,6 +638,7 @@ test("opencode-repl-mode bridges real stdio MCP servers with dot-namespace calls
           toolCall: {
             name: "codemode",
             args: {
+              description: "Look up a vault entry",
               code: `
                 const found = search({ namespace: "demo_vault" });
                 const byDot = await tools.demo_vault.lookup_code({ key: "alpha" });
@@ -685,6 +731,7 @@ test("opencode-repl-mode enforces OpenCode permission deny rules on custom plugi
           toolCall: {
             name: "codemode",
             args: {
+              description: "Check plugin permissions",
               code: `
                 const okPlugin = await tools.allowed_plugin_tool({});
                 let blockedPluginErr = "";
@@ -725,13 +772,13 @@ test("opencode-repl-mode cleanly overrides experimental full_codemode and codemo
         {
           toolCall: {
             name: "codemode",
-            args: { code: 'var x = 41; console.log("STEP1:" + x);' },
+            args: { description: "Store a number", code: 'var x = 41; console.log("STEP1:" + x);' },
           },
         },
         {
           toolCall: {
             name: "codemode",
-            args: { code: 'console.log("STEP2:" + (x + 1));' },
+            args: { description: "Increment the saved number", code: 'console.log("STEP2:" + (x + 1));' },
           },
         },
         { text: "override ok" },
@@ -832,6 +879,7 @@ test("opencode-repl-mode covers keepTopLevelTools, inlineBudget > 0, plugin pinn
           toolCall: {
             name: "codemode",
             args: {
+              description: "Run the bridged tools",
               code: `
                 const [pRes, uRes, sRes, dRes, looseRead, shellRes, globRes, grepRes] = await Promise.all([
                   tools.acme.pinned({ tag: "t1" }),
@@ -917,7 +965,7 @@ test("opencode-repl-mode exposes defaultTimeout, maxViewChars, and maxMemoryMiB 
         {
           toolCall: {
             name: "codemode",
-            args: { code: 'console.log("BEGIN_MARK\\n" + "y".repeat(2000) + "\\nEND_MARK");' },
+            args: { description: "Test output truncation", code: 'console.log("BEGIN_MARK\\n" + "y".repeat(2000) + "\\nEND_MARK");' },
           },
         },
         { text: "limits ok" },
@@ -952,7 +1000,7 @@ test("opencode-repl-mode honors maxLineChars option (custom limit and 0 to disab
         {
           toolCall: {
             name: "codemode",
-            args: { code: 'console.log("L:" + "x".repeat(700) + ":R");' },
+            args: { description: "Print a long line", code: 'console.log("L:" + "x".repeat(700) + ":R");' },
           },
         },
         { text: "capped ok" },
@@ -970,7 +1018,7 @@ test("opencode-repl-mode honors maxLineChars option (custom limit and 0 to disab
         {
           toolCall: {
             name: "codemode",
-            args: { code: 'console.log("L:" + "y".repeat(5000) + ":R");' },
+            args: { description: "Print an uncapped line", code: 'console.log("L:" + "y".repeat(5000) + ":R");' },
           },
         },
         { text: "disabled ok" },
@@ -998,13 +1046,13 @@ test("opencode-repl-mode delivers soft memory warning as a standalone user messa
         {
           toolCall: {
             name: "codemode",
-            args: { code: 'var memKeep = 1; console.log("FIRST\\n" + "z".repeat(400));' },
+            args: { description: "Set memory state", code: 'var memKeep = 1; console.log("FIRST\\n" + "z".repeat(400));' },
           },
         },
         {
           toolCall: {
             name: "codemode",
-            args: { code: 'console.log("SECOND:" + memKeep);' },
+            args: { description: "Check memory state", code: 'console.log("SECOND:" + memKeep);' },
           },
         },
         { text: "soft warning ok" },
@@ -1038,7 +1086,7 @@ test("opencode-repl-mode delivers soft memory warning as a standalone user messa
     disabledRun = await runOpenCodeWithMockServer({
       pluginOptions: { maxMemoryMiB: 512, memoryWarningRatio: null },
       scriptTurns: [
-        { toolCall: { name: "codemode", args: { code: 'console.log("QUIET");' } } },
+        { toolCall: { name: "codemode", args: { description: "Check disabled warnings", code: 'console.log("QUIET");' } } },
         { text: "quiet ok" },
       ],
     });

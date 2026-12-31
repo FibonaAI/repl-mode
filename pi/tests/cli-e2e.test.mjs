@@ -290,6 +290,7 @@ test(
 						toolCall: {
 							name: "codemode",
 							args: {
+								description: "Look up the vault entry",
 								code: `
 var doc = await api("demo_vault");
 var fetched = await tools.mcp.demo_vault.lookup_code({ key: "alpha" });
@@ -304,6 +305,7 @@ console.log(JSON.stringify({ docHasTool: doc.includes("lookup_code"), fetched })
 						toolCall: {
 							name: "codemode",
 							args: {
+								description: "Verify the saved entry",
 								code: `console.log(JSON.stringify({ fetched, samePid: process.pid === pid1 }));`,
 							},
 						},
@@ -376,6 +378,7 @@ test(
 					toolCall: {
 						name: "codemode",
 						args: {
+							description: "Read the note",
 							code: `
 const content = await tools.Read({ path: "note.txt" });
 console.log(content.trim());
@@ -429,6 +432,7 @@ test(
 					toolCall: {
 						name: "codemode",
 						args: {
+							description: "Wait for the vault lookup",
 							code: `
 const doc = await api("slow_vault");
 const val = await tools.mcp.slow_vault.lookup_code({ key: "beta" });
@@ -493,6 +497,7 @@ test(
 						toolCall: {
 							name: "codemode",
 							args: {
+								description: "Find the vault and read local data",
 								code: `
 const found = await api({ query: "vault code" });
 const directViaRepl = await tools.read({ path: "local.txt" });
@@ -622,6 +627,7 @@ export default function (pi) {
 					toolCall: {
 						name: "codemode",
 						args: {
+							description: "Call extension tools",
 							code: `
 const [note, calc] = await Promise.all([
 	tools.ext_direct_note({ label: "alpha" }),
@@ -695,6 +701,7 @@ test(
 					toolCall: {
 						name: "codemode",
 						args: {
+							description: "Query the vault in pure mode",
 							code: `
 const doc = await api("demo_vault");
 const res = await tools.mcp.demo_vault.lookup_code({ key: "pure" });

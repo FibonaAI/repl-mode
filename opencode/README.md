@@ -7,6 +7,7 @@ The OpenCode v2 plugin for [REPL Mode](https://github.com/FibonaAI/repl-mode), r
 ## Features
 
 - **Persistent Bun REPL**: Runs in a child process on OpenCode's embedded Bun, with Bun and Node.js APIs, top-level `await`, and state preserved across turns.
+- **Call titles**: The default JSON protocol requires `code` and `description`. `timeout` is optional and measured in seconds. The plugin sends the description to OpenCode as the progress and result title.
 - **Three modes** (`on` → `only` → `pure`):
   - `on`: Keep direct tools and add `codemode`.
   - `only`: Hide direct tools and call them via `tools.*` inside `codemode`.
@@ -51,6 +52,17 @@ If other plugins register tools, list this plugin last so it can bridge their to
 | `outputDir` | `~/.local/share/opencode/opencode-repl-mode/outputs/<sessionId>` | Directory for saved output and images. Old default session directories are pruned automatically (7-day TTL, 100 MiB cap). |
 | `excludeTools` | `[]` | Tool IDs to remove entirely. |
 | `keepTopLevelTools` | `[]` | Tool IDs to keep as direct tools in `only` and `pure`. |
+
+## Freeform
+
+Set `"toolProtocol": "freeform"` in the plugin’s `options`. OpenCode falls back to JSON if the model does not advertise support for text Freeform calls.
+
+OpenCode parses the `// @options:` JSON header on the first line and passes the remaining JavaScript as `code`. `description` is required, even for calls that previously sent only code or a timeout. `timeout` is optional and measured in seconds.
+
+```js
+// @options: {"description":"List files in the current directory","timeout":15}
+console.log(require("node:fs").readdirSync("."))
+```
 
 ## Development
 

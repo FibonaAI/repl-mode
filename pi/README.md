@@ -7,6 +7,7 @@ The Pi extension for [REPL Mode](https://github.com/FibonaAI/repl-mode), replaci
 ## Features
 
 - **Persistent Node.js REPL**: Isolated child process with standard Node.js APIs, top-level `await`, and state preserved across turns.
+- **Call titles**: The default JSON protocol requires `code` and `description`. `timeout` is optional and measured in seconds. Pi shows the description by default. Expand the call to see the code.
 - **Three modes** (`on` → `only` → `pure`):
   - `on`: Like Pi's `codemode: on` (`+codemode`); keep direct tools and add `codemode`.
   - `only`: Like Pi's `codemode: only`; hide direct tools and call them via `tools.*` inside `codemode`.
@@ -82,6 +83,15 @@ Inside `codemode`, Pi built-in, MCP, and extension tools are called via `tools.<
 pi --repl-mode only          # override mode ("on", "only", or "pure")
 pi --repl-tool-protocol freeform  # raw JavaScript on a grammar-capable provider
 pi --repl-package-install    # enable $REPL_ENV for this session
+```
+
+## Freeform
+
+In `freeform` mode, start with `// @options:` and a JSON object, then write JavaScript on the next line. `description` is required, even for calls that previously sent only code or a timeout. `timeout` is optional and measured in seconds.
+
+```js
+// @options: {"description":"List files in the current directory","timeout":15}
+console.log(require("node:fs").readdirSync("."))
 ```
 
 ## Development
