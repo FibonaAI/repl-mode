@@ -1,6 +1,6 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import {
-	checkMemoryWarning,
+	createMemoryWarningTracker,
 	memoryLimitReason,
 	resolveMaxMemoryMiB,
 	resolveMemoryWarningRatio,
@@ -425,9 +425,10 @@ export class NodeReplRuntime {
 			}
 		});
 
+		const checkMemoryWarning = createMemoryWarningTracker(this.maxMemoryMiB);
 		child.on("message", (message: ChildMessage) => {
 			if (this._child !== child) return;
-			this._handleChildMessage(child, message);
+			this._handleChildMessage(child, message, checkMemoryWarning);
 		});
 
 		const onTermination = (detail: string, includeStderr: boolean) => {
@@ -519,7 +520,11 @@ export class NodeReplRuntime {
 		}
 	}
 
-	private _handleChildMessage(child: ChildProcess, message: ChildMessage): void {
+	private _handleChildMessage(
+		child: ChildProcess,
+		message: ChildMessage,
+		checkMemoryWarning: ReturnType<typeof createMemoryWarningTracker>,
+	): void {
 		const active = this._activeCell;
 		if (!active || active.child !== child || active.cellId !== message?.cellId || active.settled) return;
 
@@ -529,7 +534,7 @@ export class NodeReplRuntime {
 			const reason = memoryLimitReason(message.rssBytes, this.maxMemoryMiB);
 			if (reason) this._resetForMemory(child, reason);
 			else {
-				const memoryWarning = checkMemoryWarning(message.rssBytes, this.maxMemoryMiB, active.memoryWarningRatio);
+				const memoryWarning = checkMemoryWarning(message.rssBytes, active.memoryWarningRatio);
 				if (active.interrupt !== undefined) {
 					active.finish({ ok: false, error: active.interrupt.preservedError, killChild: false, memoryWarning });
 				} else {

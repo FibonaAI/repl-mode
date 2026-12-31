@@ -304,7 +304,7 @@ test("BunReplRuntime keeps state on an async timeout and resets with a reason wh
   }
 });
 
-test("BunReplRuntime reports structured details.memoryWarning at >=80% RSS without mutating output or resetting", { skip: !BUN_BIN }, async () => {
+test("BunReplRuntime reports elevated RSS once without mutating output or resetting", { skip: !BUN_BIN }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "oc-repl-soft-mem-"));
   const idleMiB = await idleReplRssMiB(dir);
   const limit = idleMiB + 200;
@@ -336,34 +336,34 @@ test("BunReplRuntime reports structured details.memoryWarning at >=80% RSS witho
       `unexpected MiB: ${high.details.memoryWarning.rssMiB}`,
     );
 
-    // Silent cell keeps "(no output)" while still reporting details.memoryWarning.
+    // Silent cells keep "(no output)" without repeating the warning.
     const silent = await runtime.execute("var marker = kept + 1");
     assert.equal(silent.isError, false);
     assert.equal(silent.details.replReset, undefined);
     assert.equal(silent.content, "(no output)");
-    assert.equal(silent.details.memoryWarning?.limitMiB, limit);
+    assert.equal(silent.details.memoryWarning, undefined);
 
-    // Truncated output leaves both inline output and spill file pure while still reporting details.memoryWarning.
+    // Truncated output and the spill file stay free of reminders.
     const trunc = await runtime.execute('console.log("x".repeat(400))');
     assert.equal(trunc.isError, false);
     assert.equal(trunc.details.truncated, true);
     assert.equal(trunc.details.replReset, undefined);
     assert.match(trunc.content, /\[Output truncated:/);
-    assert.equal(trunc.details.memoryWarning?.limitMiB, limit);
+    assert.equal(trunc.details.memoryWarning, undefined);
     assert.equal(readFileSync(trunc.details.fullOutputPath, "utf8"), "x".repeat(400));
 
-    // Non-reset error still reports details.memoryWarning and keeps state alive.
+    // Non-reset errors keep the child and its warning state alive.
     const errRes = await runtime.execute('throw new Error("soft-boom")');
     assert.equal(errRes.isError, true);
     assert.equal(errRes.details.replReset, undefined);
     assert.match(errRes.content, /soft-boom/);
-    assert.equal(errRes.details.memoryWarning?.limitMiB, limit);
+    assert.equal(errRes.details.memoryWarning, undefined);
 
     // State was preserved throughout the soft-warning cells.
     const stillAlive = await runtime.execute("console.log(marker)");
     assert.equal(stillAlive.isError, false);
     assert.equal(stillAlive.content, "alive1");
-    assert.equal(stillAlive.details.memoryWarning?.limitMiB, limit);
+    assert.equal(stillAlive.details.memoryWarning, undefined);
 
     // Configurable memoryWarningRatio: 0/null disables, higher ratio suppresses, invalid throws.
     const disabledNull = await runtime.execute('console.log("quiet-null")', { memoryWarningRatio: null });
@@ -381,7 +381,7 @@ test("BunReplRuntime reports structured details.memoryWarning at >=80% RSS witho
     assert.equal(raised.details.memoryWarning, undefined);
     assert.equal(raised.content, "quiet-high");
 
-    const lowered = await runtime.execute('console.log("warn-low")', { memoryWarningRatio: 0.5 });
+    const lowered = await runtime.execute('console.log("warn-low")', { memoryWarningRatio: 0.01 });
     assert.equal(lowered.isError, false);
     assert.equal(lowered.details.memoryWarning?.limitMiB, limit);
     assert.equal(lowered.content, "warn-low");
@@ -400,6 +400,9 @@ test("BunReplRuntime reports structured details.memoryWarning at >=80% RSS witho
     assert.equal(over.details.replReset, true);
     assert.equal(over.details.memoryWarning, undefined);
     assert.match(over.content, /\[REPL state reset: REPL memory limit exceeded/);
+
+    const fresh = await runtime.execute('console.log("fresh")', { memoryWarningRatio: 0.01 });
+    assert.equal(fresh.details.memoryWarning?.limitMiB, limit, "new child starts with fresh warning state");
   } finally {
     await runtime.close();
     rmSync(dir, { recursive: true, force: true });

@@ -2835,6 +2835,10 @@ test("freeform description mentions custom defaultTimeout once, /reload preserve
 				],
 				stopReason: "toolUse",
 			},
+			{
+				content: [{ type: "toolCall", id: "call-mem-repeat", name: "codemode", arguments: { code: "console.log(keptMem)" } }],
+				stopReason: "toolUse",
+			},
 			{ content: [{ type: "text", text: "ok1" }], stopReason: "stop" },
 			{
 				content: [
@@ -2869,7 +2873,8 @@ test("freeform description mentions custom defaultTimeout once, /reload preserve
 	const customMemMsgs1 = memRel.session.messages.filter(
 		(m) => m.role === "custom" && m.customType === "pi-repl-mode-memory-warning",
 	);
-	assert.equal(customMemMsgs1.length, 1);
+	assert.equal(messageText(memRel.session.messages.filter(m => m.role === "toolResult")[1]), "99");
+	assert.equal(customMemMsgs1.length, 1, "second cell above the same threshold must not repeat the warning");
 	assert.equal(customMemMsgs1[0].display, true);
 
 	writeFileSync(
@@ -2878,7 +2883,7 @@ test("freeform description mentions custom defaultTimeout once, /reload preserve
 	);
 	await memRel.session.reload();
 	await memRel.session.prompt("disable ratio", { expandPromptTemplates: false });
-	const mr2 = memRel.session.messages.filter((m) => m.role === "toolResult")[1];
+	const mr2 = memRel.session.messages.filter((m) => m.role === "toolResult")[2];
 	assert.equal(mr2.isError, false);
 	assert.equal(mr2.details.memoryWarning, undefined);
 	assert.equal(messageText(mr2), `PID=${memPid1},KEPT=99`);
