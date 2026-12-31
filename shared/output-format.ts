@@ -83,6 +83,11 @@ export function stripAnsi(text: string): string {
 	return stripVTControlCharacters(text);
 }
 
+/** Keep model-provided cell descriptions on one line without terminal control sequences. */
+export function formatCellDescription(value: unknown): string {
+	return typeof value === "string" ? stripAnsi(value).replace(/[\s\p{Cc}]+/gu, " ").trim() : "";
+}
+
 /**
  * Collapse lines containing bare carriage returns (`\r` not followed by `\n`) by
  * keeping only the last non-empty `\r`-delimited segment on each such line, while

@@ -128,6 +128,14 @@ function replayPromptSections(messages) {
 	return sections;
 }
 
+function createCallRenderer(codingAgent, extResult) {
+	codingAgent.initTheme();
+	const def = extResult.extensions.find(e => e.tools.has("codemode")).tools.get("codemode").definition;
+	const theme = { fg: (_c, text) => text, bold: text => text };
+	return (args, expanded = false) => def.renderCall(args, theme, { expanded, state: {} })
+		.render(100).join("\n").replace(/\x1b\[[0-9;]*m/g, "").trim();
+}
+
 function messageText(msg) {
 	if (!msg) return "";
 	if (typeof msg.content === "string") return msg.content;
@@ -369,14 +377,18 @@ for (const [label, setting, flag, expected] of [
 	["flag disables", "freeform", "json", "function"],
 ]) {
 	test(`codemode wire protocol: ${label}`, async (t) => {
-		const raw = '// @options: {"timeout":0}\r\nconsole.log("literal comment");';
-		const plain = 'console.log("line one");\nconsole.log(\'"quoted"\');';
-		const timed = '// @options: {"timeout":0.05}\r\nawait new Promise(r => setTimeout(r, 250)); console.log("finished");';
+		const raw = '// @options: {"description":"Check timeout","timeout":0}\r\nconsole.log("literal comment");';
+		const plain = '// @options: {"description":"Print two lines"}\nconsole.log("line one");\nconsole.log(\'"quoted"\');';
+		const timed = '// @options: {"description":"Wait for timeout","timeout":0.05}\r\nawait new Promise(r => setTimeout(r, 250)); console.log("finished");';
 		const { session, seenContexts, modelRuntime } = await createTestSession(t, {
 			settings: { replMode: { toolProtocol: setting } },
 			flags: flag ? { "repl-tool-protocol": flag } : {},
 			steps: [raw, timed, plain].map((code, i) => ({
-				content: [{ type: "toolCall", id: `call-${i}`, name: "codemode", arguments: { code } }], stopReason: "toolUse",
+				content: [{
+					type: "toolCall", id: `call-${i}`, name: "codemode",
+					arguments: expected === "custom" ? { code } : { code, description: "Test the wire protocol" },
+				}],
+				stopReason: "toolUse",
 			})).concat([{ content: [{ type: "text", text: "done" }], stopReason: "stop" }]),
 		});
 		await session.prompt("run", { expandPromptTemplates: false });
@@ -395,10 +407,50 @@ for (const [label, setting, flag, expected] of [
 			const custom = capable && expected === "custom";
 			assert.equal(tool?.type, custom ? "custom" : "function");
 			assert.equal(payload.input.some(item => item.type === (custom ? "custom_tool_call_output" : "function_call_output")), true);
-			if (custom) assert.ok(payload.input.some(item => item.type === "custom_tool_call" && item.input === plain));
+			if (custom) {
+				assert.match(tool.format.definition, /@options:/);
+				assert.ok(payload.input.some(item => item.type === "custom_tool_call" && item.input === plain));
+			}
 		}
 	});
 }
+
+test("freeform requires a description and code, and renders the title before the source arrives", async (t) => {
+	const invalid = [
+		["var ran = true;", /description/],
+		['// @options: {"timeout":1}\nvar ran = true;', /description/],
+		['// @options: {"description":" "}\nvar ran = true;', /description/],
+		['// @options: {"description":"Run","other":true}\nvar ran = true;', /accepts only/],
+		['// @options: {"description":"Run"}\n', /JavaScript source/],
+	];
+	const header = '// @options: {"description":"检查状态","timeout":2}\r\n';
+	const code = header + 'console.log(typeof ran);';
+	const { session, extResult, codingAgent } = await createTestSession(t, {
+		settings: { replMode: { toolProtocol: "freeform" } },
+		steps: [
+			...[...invalid.map(([source]) => source), code].map((source, i) => ({
+				content: [{ type: "toolCall", name: "codemode", id: String(i), arguments: { code: source } }],
+				stopReason: "toolUse",
+			})),
+			{ content: [{ type: "text", text: "done" }], stopReason: "stop" },
+		],
+	});
+	await session.prompt("check freeform headers", { expandPromptTemplates: false });
+	const results = session.messages.filter(m => m.role === "toolResult");
+	for (const [i, [, pattern]] of invalid.entries()) {
+		assert.equal(results[i].isError, true);
+		assert.match(messageText(results[i]), pattern);
+	}
+	assert.equal(messageText(results.at(-1)), "undefined");
+
+	const renderCall = createCallRenderer(codingAgent, extResult);
+	const render = (source, expanded) => renderCall({ code: source }, expanded);
+	assert.equal(render(header), "codemode 检查状态 (timeout: 2s)");
+	assert.equal(render(code), render(header));
+	assert.match(render(code, true), /console\.log\(typeof ran\)/);
+	assert.doesNotMatch(render(code, true), /@options/);
+	assert.match(render(invalid[1][0]), /var ran/);
+});
 
 test("replMode.mode='on' keeps built-in & extension tools declared while replacing codemode description with optimized Node REPL prompt", async (t) => {
 	const customExt = (pi) => {
@@ -569,6 +621,7 @@ test("codemode executes persistent standard Node REPL cells with tools.*, MCP di
 						id: "call-1",
 						name: "codemode",
 						arguments: {
+							description: "Define screenshot helper",
 							code: [
 								"const multiplier = 6;",
 								"async function grab(url) { return await tools.mcp__browser__screenshot({ url }); }",
@@ -586,6 +639,7 @@ test("codemode executes persistent standard Node REPL cells with tools.*, MCP di
 						id: "call-2",
 						name: "codemode",
 						arguments: {
+							description: "Capture a screenshot",
 							code: [
 								"const res = await grab('https://example.com');",
 								"const ns = await describeNamespace('browser');",
@@ -657,7 +711,7 @@ test("pi-repl-mode opt-in allowPackageInstall enables $REPL_ENV via settings.jso
 						type: "toolCall",
 						id: "call-env-settings",
 						name: "codemode",
-						arguments: { code: "console.log(process.env.REPL_ENV ?? 'missing')" },
+						arguments: { description: "Check the package environment", code: "console.log(process.env.REPL_ENV ?? 'missing')" },
 					},
 				],
 				stopReason: "toolUse",
@@ -714,7 +768,7 @@ test("pi-repl-mode opt-in allowPackageInstall enables $REPL_ENV via settings.jso
 						type: "toolCall",
 						id: "call-big-out",
 						name: "codemode",
-						arguments: { code: "console.log('x'.repeat(60000));" },
+						arguments: { description: "Print a long result", code: "console.log('x'.repeat(60000));" },
 					},
 				],
 				stopReason: "toolUse",
@@ -754,7 +808,7 @@ test("pi-repl-mode injects one-shot reset notice BEFORE the next user message af
 						type: "toolCall",
 						id: "call-init",
 						name: "codemode",
-						arguments: { code: "const savedInMemory = 99; console.log(savedInMemory)" },
+						arguments: { description: "Save a binding", code: "const savedInMemory = 99; console.log(savedInMemory)" },
 					},
 				],
 				stopReason: "toolUse",
@@ -861,7 +915,7 @@ test("pi-repl-mode survives child exit in-turn with inline reset notice and auto
 						type: "toolCall",
 						id: "call-1",
 						name: "codemode",
-						arguments: { code: "const tempVal = 'before-exit'; process.exit(3);" },
+						arguments: { description: "Exit the REPL", code: "const tempVal = 'before-exit'; process.exit(3);" },
 					},
 				],
 				stopReason: "toolUse",
@@ -873,7 +927,7 @@ test("pi-repl-mode survives child exit in-turn with inline reset notice and auto
 						type: "toolCall",
 						id: "call-2",
 						name: "codemode",
-						arguments: { code: "console.log(JSON.stringify({ type: typeof tempVal, ok: true }))" },
+						arguments: { description: "Check for stale bindings", code: "console.log(JSON.stringify({ type: typeof tempVal, ok: true }))" },
 					},
 				],
 				stopReason: "toolUse",
@@ -907,7 +961,7 @@ test("memory limit notice reaches the model and the next call gets a fresh REPL"
 	const steps = [
 		"var marker = 1; var bytes = Buffer.alloc(160 * 1024 ** 2, 1)",
 		"console.log(typeof marker)",
-	].map((code, i) => ({ content: [{ type: "toolCall", id: `mem-${i}`, name: "codemode", arguments: { code } }], stopReason: "toolUse" }));
+	].map((code, i) => ({ content: [{ type: "toolCall", id: `mem-${i}`, name: "codemode", arguments: { description: "Test the memory limit", code } }], stopReason: "toolUse" }));
 	steps.push({ content: [{ type: "text", text: "done" }], stopReason: "stop" });
 	const { session, seenContexts } = await createTestSession(t, { settings: { replMode: { maxMemoryMiB: 128 } }, steps });
 	await session.prompt("run", { expandPromptTemplates: false });
@@ -929,7 +983,7 @@ test("pi-repl-mode injects reset notice before next user turn when idle REPL chi
 						type: "toolCall",
 						id: "call-pid",
 						name: "codemode",
-						arguments: { code: "const alive = 7; console.log(String(process.pid))" },
+						arguments: { description: "Record the child PID", code: "const alive = 7; console.log(String(process.pid))" },
 					},
 				],
 				stopReason: "toolUse",
@@ -967,7 +1021,7 @@ test("pi-repl-mode preserves live REPL process and state across /reload and rebi
 						type: "toolCall",
 						id: "call-before-reload",
 						name: "codemode",
-						arguments: { code: "const persisted = 'survived-reload'; console.log(String(process.pid))" },
+						arguments: { description: "Save state before reload", code: "const persisted = 'survived-reload'; console.log(String(process.pid))" },
 					},
 				],
 				stopReason: "toolUse",
@@ -979,7 +1033,7 @@ test("pi-repl-mode preserves live REPL process and state across /reload and rebi
 						type: "toolCall",
 						id: "call-after-reload",
 						name: "codemode",
-						arguments: { code: "console.log(JSON.stringify({ pid: process.pid, persisted }))" },
+						arguments: { description: "Check state after reload", code: "console.log(JSON.stringify({ pid: process.pid, persisted }))" },
 					},
 				],
 				stopReason: "toolUse",
@@ -1030,7 +1084,7 @@ test("pi-repl-mode resets REPL on /reload when $REPL_ENV changes instead of adop
 						type: "toolCall",
 						id: "call-1",
 						name: "codemode",
-						arguments: { code: "const envBound = 123; console.log(String(process.pid))" },
+						arguments: { description: "Record environment state", code: "const envBound = 123; console.log(String(process.pid))" },
 					},
 				],
 				stopReason: "toolUse",
@@ -1042,7 +1096,7 @@ test("pi-repl-mode resets REPL on /reload when $REPL_ENV changes instead of adop
 						type: "toolCall",
 						id: "call-2",
 						name: "codemode",
-						arguments: { code: "console.log(JSON.stringify({ pid: process.pid, envBound: typeof envBound }))" },
+						arguments: { description: "Check the changed environment", code: "console.log(JSON.stringify({ pid: process.pid, envBound: typeof envBound }))" },
 					},
 				],
 				stopReason: "toolUse",
@@ -1097,7 +1151,7 @@ test("pi-repl-mode preserves live REPL across /tree when branch diff has no code
 						type: "toolCall",
 						id: "call-1",
 						name: "codemode",
-						arguments: { code: "const kept = 'still-here'; console.log(String(process.pid))" },
+						arguments: { description: "Save branch state", code: "const kept = 'still-here'; console.log(String(process.pid))" },
 					},
 				],
 				stopReason: "toolUse",
@@ -1110,7 +1164,7 @@ test("pi-repl-mode preserves live REPL across /tree when branch diff has no code
 						type: "toolCall",
 						id: "call-2",
 						name: "codemode",
-						arguments: { code: "console.log(JSON.stringify({ pid: process.pid, kept }))" },
+						arguments: { description: "Check branch state", code: "console.log(JSON.stringify({ pid: process.pid, kept }))" },
 					},
 				],
 				stopReason: "toolUse",
@@ -1156,7 +1210,7 @@ test("pi-repl-mode resets live REPL across /tree when branch diff crosses a code
 						type: "toolCall",
 						id: "call-1",
 						name: "codemode",
-						arguments: { code: "const v1 = 1; console.log(String(process.pid))" },
+						arguments: { description: "Set the first value", code: "const v1 = 1; console.log(String(process.pid))" },
 					},
 				],
 				stopReason: "toolUse",
@@ -1168,7 +1222,7 @@ test("pi-repl-mode resets live REPL across /tree when branch diff crosses a code
 						type: "toolCall",
 						id: "call-2",
 						name: "codemode",
-						arguments: { code: "const v2 = 2; console.log(String(process.pid))" },
+						arguments: { description: "Set the second value", code: "const v2 = 2; console.log(String(process.pid))" },
 					},
 				],
 				stopReason: "toolUse",
@@ -1180,7 +1234,7 @@ test("pi-repl-mode resets live REPL across /tree when branch diff crosses a code
 						type: "toolCall",
 						id: "call-3",
 						name: "codemode",
-						arguments: { code: "console.log(JSON.stringify({ pid: process.pid, v1: typeof v1, v2: typeof v2 }))" },
+						arguments: { description: "Inspect branch bindings", code: "console.log(JSON.stringify({ pid: process.pid, v1: typeof v1, v2: typeof v2 }))" },
 					},
 				],
 				stopReason: "toolUse",
@@ -1251,7 +1305,7 @@ test("pi-repl-mode appends standalone compaction notice after session_compact, s
 						type: "toolCall",
 						id: "call-1",
 						name: "codemode",
-						arguments: { code: "var keptAfterCompact = 42; console.log(String(process.pid));" },
+						arguments: { description: "Store state before compaction", code: "var keptAfterCompact = 42; console.log(String(process.pid));" },
 					},
 				],
 				stopReason: "toolUse",
@@ -1264,7 +1318,7 @@ test("pi-repl-mode appends standalone compaction notice after session_compact, s
 						type: "toolCall",
 						id: "call-2",
 						name: "codemode",
-						arguments: { code: "console.log(JSON.stringify({ pid: process.pid, keptAfterCompact }));" },
+						arguments: { description: "Check state after compaction", code: "console.log(JSON.stringify({ pid: process.pid, keptAfterCompact }));" },
 					},
 				],
 				stopReason: "toolUse",
@@ -1276,7 +1330,7 @@ test("pi-repl-mode appends standalone compaction notice after session_compact, s
 						type: "toolCall",
 						id: "call-3-crash",
 						name: "codemode",
-						arguments: { code: "process.exit(1);" },
+						arguments: { description: "Stop the REPL", code: "process.exit(1);" },
 					},
 				],
 				stopReason: "toolUse",
@@ -1423,7 +1477,7 @@ test("pi-repl-mode appends standalone compaction notice during auto-compaction w
 						type: "toolCall",
 						id: "call-auto-1",
 						name: "codemode",
-						arguments: { code: "var autoState = 77; console.log(autoState);" },
+						arguments: { description: "Save state before auto-compaction", code: "var autoState = 77; console.log(autoState);" },
 					},
 				],
 				stopReason: "toolUse",
@@ -1503,7 +1557,7 @@ test("pi-repl-mode still emits fresh REPL reset notice after Pi restarts/resumes
 						type: "toolCall",
 						id: "call-persist-1",
 						name: "codemode",
-						arguments: { code: "var persistedVar = 123; console.log(persistedVar);" },
+						arguments: { description: "Store a session variable", code: "var persistedVar = 123; console.log(persistedVar);" },
 					},
 				],
 				stopReason: "toolUse",
@@ -1559,6 +1613,26 @@ test("pi-repl-mode still emits fresh REPL reset notice after Pi restarts/resumes
 	assert.ok(resetNoticeIdx < promptIdx, "Expected fresh REPL reset notice BEFORE the new user prompt");
 });
 
+test("codemode description is required and cannot be blank in JSON calls", async (t) => {
+	const code = "console.log('unexpected execution')";
+	const { session } = await createTestSession(t, {
+		steps: [
+			...[{ code }, { code, description: " \t" }].map((args, i) => ({
+				content: [{ type: "toolCall", id: `invalid-${i}`, name: "codemode", arguments: args }],
+				stopReason: "toolUse",
+			})),
+			{ content: [{ type: "text", text: "done" }], stopReason: "stop" },
+		],
+	});
+	await session.prompt("try invalid inputs", { expandPromptTemplates: false });
+	const results = session.messages.filter((m) => m.role === "toolResult");
+	assert.equal(results.length, 2);
+	for (const result of results) {
+		assert.equal(result.isError, true);
+		assert.match(messageText(result), /description/);
+	}
+});
+
 test("pi-repl-mode exposes optional timeout parameter (default 300s), enforces per-cell timeout, and renders timeout in call header", async (t) => {
 	const { session, seenContexts, codingAgent, extResult } = await createTestSession(t, {
 		initialActiveToolNames: ["read", "bash", "codemode"],
@@ -1570,7 +1644,7 @@ test("pi-repl-mode exposes optional timeout parameter (default 300s), enforces p
 						type: "toolCall",
 						id: "call-1",
 						name: "codemode",
-						arguments: { code: "var beforeTimeout = 1; while (true) {}", timeout: 0.15 },
+						arguments: { description: "Run until timeout", code: "var beforeTimeout = 1; while (true) {}", timeout: 0.15 },
 					},
 				],
 				stopReason: "toolUse",
@@ -1581,7 +1655,7 @@ test("pi-repl-mode exposes optional timeout parameter (default 300s), enforces p
 						type: "toolCall",
 						id: "call-2",
 						name: "codemode",
-						arguments: { code: "console.log('after:' + typeof beforeTimeout);" },
+						arguments: { description: "Check state after timeout", code: "console.log('after:' + typeof beforeTimeout);" },
 					},
 				],
 				stopReason: "toolUse",
@@ -1595,7 +1669,9 @@ test("pi-repl-mode exposes optional timeout parameter (default 300s), enforces p
 	// Verify wire schema matches aligned design
 	const declared = replayDeclaredTools(seenContexts[0].messages);
 	const codemodeSchema = declared.get("codemode").parameters;
-	assert.deepEqual(codemodeSchema.required, ["code"]);
+	assert.deepEqual(Object.keys(codemodeSchema.properties), ["code", "description", "timeout"]);
+	assert.deepEqual(codemodeSchema.required, ["code", "description"]);
+	assert.equal(codemodeSchema.properties.description.type, "string");
 	assert.equal(codemodeSchema.additionalProperties, false);
 	assert.equal(codemodeSchema.properties.code.type, "string");
 	assert.match(codemodeSchema.properties.code.description, /persistent Node\.js REPL/);
@@ -1615,19 +1691,13 @@ test("pi-repl-mode exposes optional timeout parameter (default 300s), enforces p
 	assert.equal(toolResults[1].isError, false);
 	assert.equal(messageText(toolResults[1]).trim(), "after:number");
 
-	// Verify custom renderCall displays timeout in header
-	codingAgent.initTheme();
-	const ext = extResult.extensions.find((e) => e.tools.has("codemode"));
-	const def = ext.tools.get("codemode").definition;
-	const theme = { fg: (_c, s) => s, bold: (s) => s };
-	const callComponent = def.renderCall(
-		{ code: "console.log(1);", timeout: 15 },
-		theme,
-		{ expanded: false, state: {} },
-	);
-	const renderedCall = callComponent.render(100).join("\n").replace(/\x1b\[[0-9;]*m/g, "");
-	assert.match(renderedCall, /codemode \(timeout: 15s\)/);
-	assert.match(renderedCall, /console\.log\(1\)/);
+	// The title stays visible when expanded; old sessions without descriptions still preview code.
+	const render = createCallRenderer(codingAgent, extResult);
+	const args = { code: "console.log(1);", description: "  Print\n\x1b[31mone\x1b[0m  ", timeout: 15 };
+	assert.equal(render(args), "codemode Print one (timeout: 15s)");
+	assert.match(render(args, true), /^codemode Print one \(timeout: 15s\) *\nconsole\.log\(1\)/);
+	assert.match(render({ code: args.code }), /console\.log\(1\)/);
+	assert.equal(render({ description: "Reading files" }), "codemode Reading files");
 });
 
 test("pi-repl-mode supports replMode.mode override, full describeTool() outputSchema, model-only preservation, and colliding tool names", async (t) => {
@@ -1704,6 +1774,7 @@ test("pi-repl-mode supports replMode.mode override, full describeTool() outputSc
 						id: "call-complex",
 						name: "codemode",
 						arguments: {
+							description: "Call tools with similar names",
 							code: [
 								"const dashRes = await tools['foo-bar']({ v: 'A' });",
 								"const underRes = await tools.foo_bar({ v: 'B' });",
@@ -1790,6 +1861,7 @@ test("pi-repl-mode passes nested tools.bash arguments through without overriding
 						name: "codemode",
 						arguments: {
 							timeout: 20,
+							description: "Compare shell timeouts",
 							code: [
 								"await tools.bash({ command: 'echo auto' });",
 								"await tools.bash({ command: 'echo keep', timeout: 5 });",
@@ -1807,6 +1879,7 @@ test("pi-repl-mode passes nested tools.bash arguments through without overriding
 						id: "call-default-cell-timeout",
 						name: "codemode",
 						arguments: {
+							description: "Check shell arguments",
 							code: [
 								"await tools.bash({ command: 'echo untouched' });",
 								"console.log('ok2');",
@@ -1843,6 +1916,7 @@ test("replMode.mode='pure' excludes Pi built-in file/shell tools while retaining
 						id: "pure-check-1",
 						name: "codemode",
 						arguments: {
+							description: "Inspect available tools",
 							code: [
 								"var out = { allTools: ALL_TOOLS.length, hasBash: 'bash' in tools, hasRead: 'read' in tools };",
 								"console.log(JSON.stringify(out));",
@@ -1926,6 +2000,7 @@ test("replMode.mode='pure' excludes Pi built-in file/shell tools while retaining
 						id: "pure-check-2",
 						name: "codemode",
 						arguments: {
+							description: "Call MCP and plugin tools",
 							code: [
 								"var mcpRes = await tools.mcp__demo__ping({ target: 'ok' });",
 								"var plugRes = await tools.custom_plugin({ q: 'hi' });",
@@ -2045,7 +2120,7 @@ test("replMode.defaultTimeout configures per-cell timeout and preserves state on
 						type: "toolCall",
 						id: "call-seed",
 						name: "codemode",
-						arguments: { code: "var kept = 42; console.log(kept);" },
+						arguments: { description: "Store a value", code: "var kept = 42; console.log(kept);" },
 					},
 				],
 				stopReason: "toolUse",
@@ -2056,7 +2131,7 @@ test("replMode.defaultTimeout configures per-cell timeout and preserves state on
 						type: "toolCall",
 						id: "call-hang",
 						name: "codemode",
-						arguments: { code: "await new Promise(() => {});" },
+						arguments: { description: "Wait for the default timeout", code: "await new Promise(() => {});" },
 					},
 				],
 				stopReason: "toolUse",
@@ -2067,7 +2142,7 @@ test("replMode.defaultTimeout configures per-cell timeout and preserves state on
 						type: "toolCall",
 						id: "call-verify",
 						name: "codemode",
-						arguments: { code: "console.log(`kept=${kept}`);" },
+						arguments: { description: "Check the stored value", code: "console.log(`kept=${kept}`);" },
 					},
 				],
 				stopReason: "toolUse",
@@ -2174,6 +2249,7 @@ test("replMode.inlineBudget truncation keeps full REPL discovery, rich schema do
 						id: "call-discover",
 						name: "codemode",
 						arguments: {
+							description: "Discover analytics tools",
 							code: [
 								"const ns = await describeNamespace('analytics');",
 								"const found = await searchTools('analytics metrics');",
@@ -2277,6 +2353,7 @@ test("deferred namespaces (deferred-only and mixed) surface in <codemode> across
 							id: `call-deferred-${mode}`,
 							name: "codemode",
 							arguments: {
+								description: "Look up a vault entry",
 								code: [
 									"const apiOut = await api('vault', 'jobs');",
 									"const secret = await tools.mcp.vault.get({ key: 'token' });",
@@ -2368,6 +2445,7 @@ test("api(), loose tools.* case/punctuation matching, dot-namespace access, and 
 						id: "call-loose",
 						name: "codemode",
 						arguments: {
+							description: "Find and call echo tools",
 							code: [
 								"const apiRes = await api('docs', { query: 'echo input' });",
 								"const looseCall = await tools.CustomEcho({ text: 'hi' });",
@@ -2441,6 +2519,7 @@ test("pendingNamespaces appear as connecting in <codemode> and calls / api() wai
 						id: "call-pending",
 						name: "codemode",
 						arguments: {
+							description: "Wait for pending tools",
 							code: [
 								"const [callRes, apiRes, brokenErr] = await Promise.all([",
 								"  tools.MCP.Slow.Echo({ msg: 'arrived' }),",
@@ -2595,6 +2674,7 @@ test("nested tool errors, MCP structured isError passthrough, tool_call blocking
 						id: "call-errors-and-concurrency",
 						name: "codemode",
 						arguments: {
+							description: "Inspect tool errors",
 							code: [
 								"let plainErr = '';",
 								"try { await tools.plain_fail({ reason: 'bad' }); } catch (e) { plainErr = e.message; }",
@@ -2699,6 +2779,7 @@ test("replMode.defaultTimeout, maxViewChars, and maxMemoryMiB surface once to th
 						id: "call-big-out",
 						name: "codemode",
 						arguments: {
+							description: "Test output truncation",
 							code: 'console.log("BEGIN_MARK\\n" + "y".repeat(2000) + "\\nEND_MARK");',
 						},
 					},
@@ -2737,7 +2818,7 @@ test("freeform description mentions custom defaultTimeout once, /reload preserve
 	});
 	await ff.session.prompt("check freeform timeout description", { expandPromptTemplates: false });
 	const cm = replayDeclaredTools(ff.seenContexts[0].messages).get("codemode");
-	assert.match(cm.description, /\/\/ @options: \{"timeout": <seconds>\}.*45s default cell timeout\./);
+	assert.match(cm.description, /\/\/ @options: \{"description":.*"timeout":.*description. is required.*optional \(default 45s\)/);
 	assert.equal(cm.description.match(/45/g)?.length, 1);
 	assert.match(cm.description, /Output over 12000 characters is truncated\./);
 
@@ -2753,7 +2834,7 @@ test("freeform description mentions custom defaultTimeout once, /reload preserve
 						type: "toolCall",
 						id: "call-seed",
 						name: "codemode",
-						arguments: { code: "var kept = 777; console.log(process.pid);" },
+						arguments: { description: "Save process state", code: "var kept = 777; console.log(process.pid);" },
 					},
 				],
 				stopReason: "toolUse",
@@ -2765,7 +2846,7 @@ test("freeform description mentions custom defaultTimeout once, /reload preserve
 						type: "toolCall",
 						id: "call-after-reload",
 						name: "codemode",
-						arguments: { code: 'console.log("PID=" + process.pid + ",KEPT=" + kept + "\\n" + "w".repeat(1200) + "\\nTAIL_OK");' },
+						arguments: { description: "Check the new output limit", code: 'console.log("PID=" + process.pid + ",KEPT=" + kept + "\\n" + "w".repeat(1200) + "\\nTAIL_OK");' },
 					},
 				],
 				stopReason: "toolUse",
@@ -2801,7 +2882,7 @@ test("freeform description mentions custom defaultTimeout once, /reload preserve
 						type: "toolCall",
 						id: "call-bad-cfg",
 						name: "codemode",
-						arguments: { code: "console.log(1)" },
+						arguments: { description: "Print a number", code: "console.log(1)" },
 					},
 				],
 				stopReason: "toolUse",
@@ -2830,13 +2911,13 @@ test("freeform description mentions custom defaultTimeout once, /reload preserve
 						type: "toolCall",
 						id: "call-mem-1",
 						name: "codemode",
-						arguments: { code: 'var keptMem = 99; console.log(process.pid + "\\n" + "z".repeat(400));' },
+						arguments: { description: "Record memory state", code: 'var keptMem = 99; console.log(process.pid + "\\n" + "z".repeat(400));' },
 					},
 				],
 				stopReason: "toolUse",
 			},
 			{
-				content: [{ type: "toolCall", id: "call-mem-repeat", name: "codemode", arguments: { code: "console.log(keptMem)" } }],
+				content: [{ type: "toolCall", id: "call-mem-repeat", name: "codemode", arguments: { description: "Check the saved value", code: "console.log(keptMem)" } }],
 				stopReason: "toolUse",
 			},
 			{ content: [{ type: "text", text: "ok1" }], stopReason: "stop" },
@@ -2846,7 +2927,7 @@ test("freeform description mentions custom defaultTimeout once, /reload preserve
 						type: "toolCall",
 						id: "call-mem-2",
 						name: "codemode",
-						arguments: { code: 'console.log("PID=" + process.pid + ",KEPT=" + keptMem);' },
+						arguments: { description: "Check the memory setting", code: 'console.log("PID=" + process.pid + ",KEPT=" + keptMem);' },
 					},
 				],
 				stopReason: "toolUse",
@@ -2903,7 +2984,7 @@ test("freeform description mentions custom defaultTimeout once, /reload preserve
 						type: "toolCall",
 						id: "call-bad-ratio",
 						name: "codemode",
-						arguments: { code: "console.log(1)" },
+						arguments: { description: "Print a number", code: "console.log(1)" },
 					},
 				],
 				stopReason: "toolUse",
@@ -3009,7 +3090,7 @@ test("Pi 1.11 directCallError guides direct calls to codemode/deferred tools whi
 
 function cellSteps(...cells) {
 	return [...cells.map((code, i) => ({
-		content: [{ type: "toolCall", id: `cell-${i}`, name: "codemode", arguments: { code } }],
+		content: [{ type: "toolCall", id: `cell-${i}`, name: "codemode", arguments: { description: "Test the tool bridge", code } }],
 		stopReason: "toolUse",
 	})), { content: [{ type: "text", text: "done" }], stopReason: "stop" }];
 }
@@ -3373,6 +3454,7 @@ for (const mode of ["only", "pure"]) {
 							id: "call-cm-deferred",
 							name: "codemode",
 							arguments: {
+								description: "Discover vault tools",
 								code: [
 									"const vaultApi = await api('vault');",
 									"const searchApi = await api({ query: 'secret' });",
@@ -3531,6 +3613,7 @@ test("replMode.mode='on' keeps built-in tool_search completely unchanged alongsi
 						id: "call-cm-on",
 						name: "codemode",
 						arguments: {
+							description: "Check tool search visibility",
 							code: [
 								"const hasTs = ALL_TOOLS.some((t) => t.name === 'tool_search');",
 								"const res = await tools.mcp.vault.lookup({ key: 'k2' });",
@@ -3581,7 +3664,7 @@ test("replMode.maxLineChars configures per-line capping, disables at 0 across /r
 						type: "toolCall",
 						id: "call-cap-on",
 						name: "codemode",
-						arguments: { code: 'var keptLine = 42; console.log("PID=" + process.pid); console.log("L:" + "x".repeat(700) + ":R");' },
+						arguments: { description: "Print a long line", code: 'var keptLine = 42; console.log("PID=" + process.pid); console.log("L:" + "x".repeat(700) + ":R");' },
 					},
 				],
 				stopReason: "toolUse",
@@ -3593,7 +3676,7 @@ test("replMode.maxLineChars configures per-line capping, disables at 0 across /r
 						type: "toolCall",
 						id: "call-cap-off",
 						name: "codemode",
-						arguments: { code: 'console.log("PID=" + process.pid + ",KEPT=" + keptLine); console.log("L:" + "y".repeat(5000) + ":R");' },
+						arguments: { description: "Check the updated line limit", code: 'console.log("PID=" + process.pid + ",KEPT=" + keptLine); console.log("L:" + "y".repeat(5000) + ":R");' },
 					},
 				],
 				stopReason: "toolUse",
@@ -3634,7 +3717,7 @@ test("replMode.maxLineChars configures per-line capping, disables at 0 across /r
 						type: "toolCall",
 						id: "call-bad-line-limit",
 						name: "codemode",
-						arguments: { code: "console.log(1)" },
+						arguments: { description: "Print a number", code: "console.log(1)" },
 					},
 				],
 				stopReason: "toolUse",
@@ -3675,6 +3758,7 @@ test("pi-repl-mode cleans stale sibling output dirs on session_start while prese
 						id: "call-cleanup-1",
 						name: "codemode",
 						arguments: {
+							description: "Print text and an image",
 							code: `console.log("x".repeat(400)); image(Buffer.from("${TINY_PNG_BASE64}", "base64"));`,
 						},
 					},
@@ -3744,7 +3828,7 @@ test("pi-repl-mode respects cross-process output leases and releases its own lea
 						type: "toolCall",
 						id: "call-lease-1",
 						name: "codemode",
-						arguments: { code: 'console.log("x".repeat(400));' },
+						arguments: { description: "Print a short result", code: 'console.log("x".repeat(400));' },
 					},
 				],
 				stopReason: "toolUse",

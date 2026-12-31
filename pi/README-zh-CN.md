@@ -7,6 +7,7 @@
 ## 功能
 
 - **持久 Node.js REPL**：运行在隔离的子进程里，支持标准 Node.js API 和顶层 `await`，状态在多轮之间保留。
+- **调用说明**：默认的 JSON 调用必填 `code` 和 `description`，可选 `timeout`（秒）。Pi 默认显示描述，展开后可查看代码。
 - **三种模式**（`on` → `only` → `pure`）：
   - `on`：类似 Pi 的 `codemode: on`（`+codemode`），保留直接工具并加上 `codemode`。
   - `only`：类似 Pi 的 `codemode: only`，隐藏直接工具，在 `codemode` 里通过 `tools.*` 调用。
@@ -82,6 +83,15 @@ pi install npm:pi-repl-mode
 pi --repl-mode only          # 覆盖模式（"on"、"only" 或 "pure"）
 pi --repl-tool-protocol freeform  # 在支持语法约束的模型服务上直接发送原始 JavaScript
 pi --repl-package-install    # 本次会话启用 $REPL_ENV
+```
+
+## Freeform
+
+使用 `freeform` 时，第一行写 `// @options:` 和一个 JSON 对象，下一行开始写 JavaScript。`description` 必填，`timeout` 可选，单位为秒。以前只写代码或只指定超时时间的调用需要补上描述。
+
+```js
+// @options: {"description":"列出当前目录的文件","timeout":15}
+console.log(require("node:fs").readdirSync("."))
 ```
 
 ## 开发

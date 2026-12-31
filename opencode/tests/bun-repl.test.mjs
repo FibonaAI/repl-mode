@@ -658,8 +658,10 @@ test("opencode-repl-mode isolates tool catalogs per tool.transform and handles c
     assert.equal(subCtxInput.tools.codemode.input.$comment, undefined);
 
     // Calling primary's codemode AFTER subagent transform still sees primary's full catalog
+    const updates = [];
     const rPrimary = await primary.codemode.execute(
       {
+        description: "Check primary tools",
         code: `
           const a = await tools.foo_bar({ v: "1" });
           const b = await tools["foo-bar"]({ v: "2" });
@@ -668,9 +670,11 @@ test("opencode-repl-mode isolates tool catalogs per tool.transform and handles c
           console.log(JSON.stringify({ a, b, c, d }));
         `,
       },
-      { sessionID: "sess-primary", id: "call-1" },
+      { sessionID: "sess-primary", id: "call-1", progress: async (update) => updates.push(update) },
     );
     assert.equal(rPrimary.metadata.isError, false, rPrimary.content);
+    assert.deepEqual(updates, [{ title: "Check primary tools" }]);
+    assert.equal(rPrimary.metadata.title, "Check primary tools");
     assert.deepEqual(JSON.parse(rPrimary.content), {
       a: "under:1",
       b: "dash:2",
@@ -681,6 +685,7 @@ test("opencode-repl-mode isolates tool catalogs per tool.transform and handles c
     // Subagent's codemode only sees its own catalog (beta_only is unavailable)
     const rSub = await subagent.codemode.execute(
       {
+        description: "Check subagent tools",
         code: `
           const own = await tools.foo_bar({ v: "9" });
           let betaErr = "";

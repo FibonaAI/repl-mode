@@ -6,7 +6,9 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Container, Spacer, Text, type Component } from "@earendil-works/pi-tui";
 import { formatCall, formatCost } from "./vendor/pi-codemode/model-globals.ts";
+import { readFreeformOptions } from "./freeform.ts";
 import type { NodeReplToolDetails } from "./node-repl.ts";
+import { formatCellDescription } from "./shared/output-format.ts";
 import { CODEMODE_TOOL_NAME } from "./prompt.ts";
 
 const CODE_PREVIEW_LINES = 10;
@@ -92,14 +94,27 @@ function extractTextOutput(
 
 export const replRenderers: ToolRenderers = {
 	renderCall(args, theme, context) {
-		const rawArgs = (args ?? {}) as { code?: unknown; timeout?: unknown };
-		const code = typeof rawArgs.code === "string" ? rawArgs.code : null;
-		const timeout =
+		const rawArgs = (args ?? {}) as { code?: unknown; description?: unknown; timeout?: unknown };
+		let code = typeof rawArgs.code === "string" ? rawArgs.code : null;
+		let description = formatCellDescription(rawArgs.description);
+		let timeout =
 			typeof rawArgs.timeout === "number" && Number.isFinite(rawArgs.timeout) && rawArgs.timeout > 0
 				? rawArgs.timeout
 				: undefined;
 
+		if (rawArgs.description === undefined && code?.trimStart().startsWith("// @options:")) {
+			try {
+				const options = readFreeformOptions(code);
+				description = options.description;
+				timeout ??= options.timeout;
+				code = options.source;
+			} catch {
+				// Keep the raw preview for incomplete headers and older timeout-only calls.
+			}
+		}
+
 		let title = theme.fg("toolTitle", theme.bold(CODEMODE_TOOL_NAME));
+		if (description) title += ` ${theme.fg("accent", description)}`;
 		if (timeout !== undefined) {
 			title += ` ${theme.fg("muted", `(timeout: ${timeout}s)`)}`;
 		}
@@ -107,13 +122,13 @@ export const replRenderers: ToolRenderers = {
 		const component = (context.lastComponent as Container | undefined) ?? new Container();
 		component.clear();
 
-		if (code === null) {
+		if (code === null && context.argsComplete) {
 			component.addChild(new Text(`${title} ${theme.fg("error", "[invalid arg]")}`, 0, 0));
 			return component;
 		}
 
 		component.addChild(new Text(title, 0, 0));
-		if (code) {
+		if (code && (context.expanded || !description)) {
 			const highlighted = highlightJavaScript(code);
 			component.addChild(
 				context.expanded
