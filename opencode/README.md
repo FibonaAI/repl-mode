@@ -45,7 +45,7 @@ If other plugins register tools, list this plugin last so it can bridge their to
 | `maxViewChars` | `50000` | Max inline output characters; longer output is truncated and saved to a file. |
 | `maxLineChars` | `4000` | Max inline characters per single line before capping (`0` disables; raw output is saved on spill). |
 | `maxMemoryMiB` | `512` | REPL memory limit in MiB. Exceeding it resets the REPL. |
-| `memoryWarningRatio` | `0.8` | Soft RSS warning threshold as a fraction of `maxMemoryMiB` in `(0, 1]`. Set `0` or `null` to disable. |
+| `memoryWarningRatio` | `0.8` | RSS warning threshold as a fraction of `maxMemoryMiB` in `(0, 1]`. Set `0` or `null` to disable. By default, the REPL warns once at 80% and again at 95%, then re-arms below 75%. Crossing both levels at once produces one notice. |
 | `allowPackageInstall` | `false` | Allow package installs in `$REPL_ENV`. |
 | `envDir` | `~/.local/share/opencode/opencode-repl-mode/env` | Directory for REPL packages. |
 | `outputDir` | `~/.local/share/opencode/opencode-repl-mode/outputs/<sessionId>` | Directory for saved output and images. Old default session directories are pruned automatically (7-day TTL, 100 MiB cap). |

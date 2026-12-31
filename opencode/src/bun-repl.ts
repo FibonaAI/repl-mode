@@ -16,7 +16,7 @@ import {
 import { buildReplResetNote } from "./prompt.ts";
 import { createChildExitCleanup, killProcessTreeSync } from "./shared/repl-process.ts";
 import {
-  checkMemoryWarning,
+  createMemoryWarningTracker,
   memoryLimitReason,
   resolveMaxMemoryMiB,
   resolveMemoryWarningRatio,
@@ -324,6 +324,7 @@ export class BunReplRuntime {
       this.stderrTail = (this.stderrTail + chunk).slice(-MAX_STDERR_TAIL_BYTES);
     });
 
+    const checkMemoryWarning = createMemoryWarningTracker(this.maxMemoryMiB);
     child.on("message", (raw: any) => {
       if (!raw || typeof raw !== "object") return;
       if (raw.type === "ready") {
@@ -340,7 +341,7 @@ export class BunReplRuntime {
         }
         return;
       }
-      this._handleChildMessage(child, raw);
+      this._handleChildMessage(child, raw, checkMemoryWarning);
     });
 
     child.on("error", (err) => {
@@ -408,7 +409,7 @@ export class BunReplRuntime {
     return { child, ready };
   }
 
-  _handleChildMessage(child, msg) {
+  _handleChildMessage(child, msg, checkMemoryWarning: ReturnType<typeof createMemoryWarningTracker>) {
     const active = this.activeCell;
     if (!active || active.child !== child || active.cellId !== msg.cellId || active.settled) return;
 
@@ -426,7 +427,7 @@ export class BunReplRuntime {
       const reason = memoryLimitReason(msg.rssBytes, this.maxMemoryMiB);
       if (reason) this._resetForMemory(child, reason);
       else {
-        const memoryWarning = checkMemoryWarning(msg.rssBytes, this.maxMemoryMiB, active.memoryWarningRatio);
+        const memoryWarning = checkMemoryWarning(msg.rssBytes, active.memoryWarningRatio);
         if (active.interrupt !== undefined) {
           active.finish({ ok: false, error: active.interrupt.preservedError, memoryWarning });
         } else {

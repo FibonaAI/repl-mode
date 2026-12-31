@@ -1025,16 +1025,14 @@ test("opencode-repl-mode delivers soft memory warning as a standalone user messa
     const noticeText1 = JSON.stringify(notice1.content);
     assert.match(noticeText1, /\[opencode-repl-mode\] The persistent Bun REPL is using \d+ \/ 512 MiB RSS\./);
 
-    // Step 3 request: first notice remains anchored at the same index (prefix-cache-safe), and second cell adds its own after output #2.
+    // Step 3 request: first notice remains anchored at the same index (prefix-cache-safe), with no duplicate after output #2.
     const input2 = run.primaryRequests[2].input;
     assert.deepEqual(input2[outIdx1 + 1], notice1);
     const lastOutIdx = input2.findLastIndex((m) => m.type === "function_call_output");
     assert.ok(lastOutIdx > outIdx1 + 1);
     assert.match(String(input2[lastOutIdx]?.output ?? ""), /SECOND:1/);
     assert.doesNotMatch(String(input2[lastOutIdx]?.output ?? ""), /\[opencode-repl-mode\]|MiB RSS/);
-    const notice2 = input2[lastOutIdx + 1];
-    assert.equal(notice2?.role, "user");
-    assert.match(JSON.stringify(notice2.content), /\[opencode-repl-mode\] The persistent Bun REPL is using \d+ \/ 512 MiB RSS\./);
+    assert.doesNotMatch(JSON.stringify(input2.slice(lastOutIdx + 1)), /The persistent Bun REPL is using/);
 
     // Setting memoryWarningRatio: null suppresses standalone memory warnings.
     disabledRun = await runOpenCodeWithMockServer({

@@ -83,7 +83,7 @@ test("idle memory allocation triggers a reset without a running cell", async t =
 	assert.equal(resultText(await runtime.execute("console.log(typeof retained)")), "undefined");
 });
 
-test("soft memory warning reports structured details.memoryWarning at >=80% RSS without mutating output or resetting", async (t) => {
+test("soft memory warning reports elevated RSS once without mutating output or resetting", async (t) => {
 	const { runtime: probe } = createRuntime(t, { maxMemoryMiB: 1 << 20 });
 	const probeRes = await probe.execute("console.log(process.memoryUsage.rss())");
 	const idleMiB = Math.ceil(Number(resultText(probeRes)) / 1024 ** 2);
@@ -113,28 +113,28 @@ test("soft memory warning reports structured details.memoryWarning at >=80% RSS 
 		`unexpected MiB: ${high.details.memoryWarning.rssMiB}`,
 	);
 
-	// Silent cell keeps "(no output)" while still reporting details.memoryWarning.
+	// Silent cells keep "(no output)" without repeating the warning.
 	const silent = await runtime.execute("var marker = kept + 1");
 	assert.equal(silent.isError, undefined);
 	assert.equal(silent.details.replReset, undefined);
 	assert.equal(resultText(silent), "(no output)");
-	assert.equal(silent.details.memoryWarning?.limitMiB, limit);
+	assert.equal(silent.details.memoryWarning, undefined);
 
-	// Truncated output leaves both inline output and spill file pure while still reporting details.memoryWarning.
+	// Truncated output and the spill file stay free of reminders.
 	const trunc = await runtime.execute('console.log("x".repeat(400))');
 	assert.equal(trunc.isError, undefined);
 	assert.equal(trunc.details.truncated, true);
 	assert.equal(trunc.details.replReset, undefined);
 	assert.match(resultText(trunc), /\[Output truncated:/);
-	assert.equal(trunc.details.memoryWarning?.limitMiB, limit);
+	assert.equal(trunc.details.memoryWarning, undefined);
 	assert.equal(readFileSync(trunc.details.fullOutputPath, "utf8"), "x".repeat(400));
 
-	// Non-reset error still reports details.memoryWarning and keeps state alive.
+	// Non-reset errors keep the child and its warning state alive.
 	const errRes = await runtime.execute('throw new Error("soft-boom")');
 	assert.equal(errRes.isError, true);
 	assert.equal(errRes.details.replReset, undefined);
 	assert.match(resultText(errRes), /soft-boom/);
-	assert.equal(errRes.details.memoryWarning?.limitMiB, limit);
+	assert.equal(errRes.details.memoryWarning, undefined);
 	assert.equal(runtime.childPid, pid);
 
 	// Configurable memoryWarningRatio: 0/null disables, higher ratio suppresses, invalid throws.
@@ -153,7 +153,7 @@ test("soft memory warning reports structured details.memoryWarning at >=80% RSS 
 	assert.equal(raised.details.memoryWarning, undefined);
 	assert.equal(resultText(raised), "quiet-high");
 
-	const lowered = await runtime.execute('console.log("warn-low")', { memoryWarningRatio: 0.5 });
+	const lowered = await runtime.execute('console.log("warn-low")', { memoryWarningRatio: 0.01 });
 	assert.equal(lowered.isError, undefined);
 	assert.equal(lowered.details.memoryWarning?.limitMiB, limit);
 	assert.equal(resultText(lowered), "warn-low");
@@ -167,6 +167,9 @@ test("soft memory warning reports structured details.memoryWarning at >=80% RSS 
 	assert.equal(over.details.replReset, true);
 	assert.equal(over.details.memoryWarning, undefined);
 	assert.match(resultText(over), /\[REPL state reset: REPL memory limit exceeded/);
+
+	const fresh = await runtime.execute('console.log("fresh")', { memoryWarningRatio: 0.01 });
+	assert.equal(fresh.details.memoryWarning?.limitMiB, limit, "new child starts with fresh warning state");
 });
 
 test("Persistent Node REPL uses standard Node.js semantics, explicit output only, and no QuickJS DSL globals", async (t) => {

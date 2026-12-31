@@ -315,8 +315,43 @@ test("pi and opencode repl-memory defaults, thresholds, and validation stay alig
 		const label = `rssBytes=${String(rssBytes)}, limitMiB=${limitMiB}, ratio=${String(ratio)}`;
 		assert.equal(piMem.memoryLimitReason(rssBytes, limitMiB), expectedLimit, label);
 		assert.equal(ocMem.memoryLimitReason(rssBytes, limitMiB), expectedLimit, label);
-		assert.deepEqual(piMem.checkMemoryWarning(rssBytes, limitMiB, ratio), expectedWarning, label);
-		assert.deepEqual(ocMem.checkMemoryWarning(rssBytes, limitMiB, ratio), expectedWarning, label);
+		assert.deepEqual(piMem.createMemoryWarningTracker(limitMiB)(rssBytes, ratio), expectedWarning, label);
+		assert.deepEqual(ocMem.createMemoryWarningTracker(limitMiB)(rssBytes, ratio), expectedWarning, label);
+	}
+});
+
+test("shared repl-memory warns once per level until RSS drops below 75%", () => {
+	for (const mem of [piMem, ocMem]) {
+		const check = mem.createMemoryWarningTracker(100);
+		assert.deepEqual(check(80 * MIB), { rssMiB: 80, limitMiB: 100 });
+		assert.equal(check(95 * MIB - 1), undefined, "do not escalate on rounded MiB");
+		assert.deepEqual(check(95 * MIB), { rssMiB: 95, limitMiB: 100 });
+		for (const sample of [100 * MIB, 90 * MIB, 75 * MIB, undefined, NaN, 80 * MIB, 95 * MIB]) {
+			assert.equal(check(sample), undefined, String(sample));
+		}
+		assert.equal(check(75 * MIB - 1), undefined);
+		assert.equal(check(80 * MIB)?.rssMiB, 80);
+		assert.equal(check(96 * MIB)?.rssMiB, 96);
+
+		// A first sample already above 95% consumes both levels, including on a new child.
+		const fresh = mem.createMemoryWarningTracker(512);
+		const notices = [503, 488, 489, 489, 428].map(mib => fresh(mib * MIB)).filter(Boolean);
+		assert.deepEqual(notices, [{ rssMiB: 503, limitMiB: 512 }]);
+	}
+});
+
+test("shared repl-memory honors custom thresholds and re-arms on configuration changes", () => {
+	for (const mem of [piMem, ocMem]) {
+		const check = mem.createMemoryWarningTracker(100);
+		assert.equal(check(95 * MIB, 0.98), undefined);
+		assert.equal(check(98 * MIB, 0.98)?.rssMiB, 98);
+		assert.equal(check(99 * MIB, 0.98), undefined);
+		assert.equal(check(60 * MIB, 0.5)?.rssMiB, 60);
+		assert.equal(check(60 * MIB, 0.5), undefined);
+		assert.equal(check(49 * MIB, 0.5), undefined);
+		assert.equal(check(60 * MIB, 0.5)?.rssMiB, 60);
+		assert.equal(check(99 * MIB, null), undefined);
+		assert.equal(check(60 * MIB, 0.5)?.rssMiB, 60);
 	}
 });
 

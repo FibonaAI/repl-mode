@@ -71,7 +71,7 @@ pi install npm:pi-repl-mode
 | `maxViewChars` | `50000` | 单次内联输出的最大字符数，超出时截断并保存完整输出。 |
 | `maxLineChars` | `4000` | 单行内联输出的最大字符数，超出时截断并保存原始输出（设为 `0` 禁用）。 |
 | `maxMemoryMiB` | `512` | REPL 内存上限（MiB），超过后重置 REPL。 |
-| `memoryWarningRatio` | `0.8` | 软内存预警阈值，占 `maxMemoryMiB` 的比例（`(0, 1]`）；设为 `0` 或 `null` 关闭预警。 |
+| `memoryWarningRatio` | `0.8` | RSS 预警阈值，占 `maxMemoryMiB` 的比例，取值为 `(0, 1]`。设为 `0` 或 `null` 可关闭。默认在 80% 和 95% 各提醒一次，同时跨过两档只提醒一次。降至 75% 以下后可再次提醒。 |
 | `allowPackageInstall` | `false` | 是否允许在 `$REPL_ENV` 里安装包。 |
 | `envDir` | `<agentDir>/pi-repl-mode/env` | REPL 包的安装目录。 |
 | `outputDir` | `<agentDir>/pi-repl-mode/outputs/<sessionId>` | 保存长输出和图片的目录。默认目录下的旧会话会自动清理（7 天过期、100 MiB 上限）。 |

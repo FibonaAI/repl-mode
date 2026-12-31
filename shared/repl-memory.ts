@@ -35,18 +35,35 @@ export function memoryLimitReason(rssBytes: number | undefined, limitMiB: number
 		: undefined;
 }
 
-/** Return RSS and limit in MiB when post-cell RSS reaches the soft threshold without exceeding the hard limit. */
-export function checkMemoryWarning(
-	rssBytes: number | undefined,
-	limitMiB: number,
-	warningRatio: number | null = DEFAULT_MEMORY_WARNING_RATIO,
-): MemoryWarningInfo | undefined {
-	if (warningRatio === null || warningRatio <= 0 || typeof rssBytes !== "number" || !Number.isFinite(rssBytes)) {
-		return undefined;
-	}
+/** Track post-cell RSS per child; only a recovery or a settings change re-arms both levels. */
+export function createMemoryWarningTracker(limitMiB: number) {
 	const limitBytes = limitMiB * MIB;
-	if (rssBytes > limitBytes || rssBytes < limitBytes * warningRatio) return undefined;
-	return { rssMiB: Math.ceil(rssBytes / MIB), limitMiB };
+	let previousRatio: number | null = DEFAULT_MEMORY_WARNING_RATIO;
+	let highestLevel = 0;
+
+	return function checkMemoryWarning(
+		rssBytes: number | undefined,
+		warningRatio: number | null = DEFAULT_MEMORY_WARNING_RATIO,
+	): MemoryWarningInfo | undefined {
+		if (warningRatio !== previousRatio) {
+			previousRatio = warningRatio;
+			highestLevel = 0;
+		}
+		if (warningRatio === null || warningRatio <= 0 || typeof rssBytes !== "number" || !Number.isFinite(rssBytes)) {
+			return undefined;
+		}
+		if (rssBytes < limitBytes * warningRatio) {
+			// A custom threshold below 75% must also be cleared before re-arming.
+			if (rssBytes < limitBytes * 0.75) highestLevel = 0;
+			return undefined;
+		}
+		if (rssBytes > limitBytes) return undefined;
+
+		const level = rssBytes >= limitBytes * 0.95 ? 2 : 1;
+		if (level <= highestLevel) return undefined;
+		highestLevel = level;
+		return { rssMiB: Math.ceil(rssBytes / MIB), limitMiB };
+	};
 }
 
 /** Read resident bytes from outside the REPL, even while its JS thread is blocked. */
