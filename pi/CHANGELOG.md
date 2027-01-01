@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.5.0] - 2026-12-31
+
+### Breaking changes
+
+- New `codemode` calls require a non-blank `description` alongside `code`. For Freeform calls, put it on the first line as `// @options: {"description":"List test files"}` and start JavaScript on the next line. `timeout` remains optional. Existing sessions need no migration (#29).
+
+### Added
+
+- Pi shows the description in the collapsed call header. Expand the call to see the code. Older calls without a description still show a code preview (#29).
+- Memory notices warn once at 80% of the REPL limit and again at 95% by default, then reset below 75%. Set `memoryWarningRatio` to adjust the first threshold or use `0` or `null` to disable warnings (#26, #28).
+- `maxLineChars` limits long lines in the model’s view to 4,000 characters by default while keeping the area around error carets. Set it to `0` to disable the per-line limit (#25).
+
+### Changed
+
+- In `only` and `pure` modes, discover tools with `await api(...)` instead of calling Pi’s `tool_search` directly (#24).
+- Automatic cleanup removes inactive session outputs older than seven days or beyond a 100 MiB budget, oldest first. It skips active sessions, symlinks, and custom `outputDir` locations (#27).
+
+### Fixed
+
+- Saved output files retain raw subprocess error streams even when the inline view truncates them (#25).
+- Repeated timeouts and cancellations can interrupt synchronous JavaScript without losing REPL state, and forced resets preserve the reason for interruption (#22).
+- Compaction notices no longer modify Pi’s stored conversation summary (#23).
+- If an upgrade or removal leaves a running session without its REPL script, the next launch fails immediately with instructions to reload or restart Pi (#21).
+
 ## [0.4.1] - 2026-12-25
 
 ### Changed
